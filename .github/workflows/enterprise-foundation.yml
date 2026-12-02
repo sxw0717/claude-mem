@@ -8,6 +8,10 @@ on:
       - "src/server/routes/v1/ServerV1PostgresRoutes.ts"
       - "src/server/realtime/**"
       - "src/storage/postgres/**"
+      - "src/services/sync/EnterpriseMemorySync.ts"
+      - "src/services/worker/DatabaseManager.ts"
+      - "src/services/worker/http/routes/CloudSyncRoutes.ts"
+      - "tests/services/sync/**"
       - "tests/server/postgres-api-key-salted.test.ts"
       - "tests/server/enterprise-*.test.ts"
       - "tests/server/enterprise-bootstrap.test.ts"
@@ -38,6 +42,7 @@ jobs:
       - run: bun run test:lanes:check
       - run: bun test tests/server/postgres-api-key-salted.test.ts
       - run: bun test tests/storage/postgres/teams-rbac.test.ts
+      - run: bun test tests/services/sync/EnterpriseMemorySync.test.ts
 
   postgres-enterprise-and-change-feed:
     runs-on: ubuntu-latest
