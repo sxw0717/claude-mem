@@ -1681,6 +1681,35 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           }
           return results;
         });
+        const embedInputs = body.records
+          .filter((record, index) => imported[index]?.outcome === 'created')
+          .map(record => ({
+            id: record.id,
+            projectId,
+            teamId,
+            serverSessionId: null,
+            kind: record.kind,
+            content: record.content,
+            metadata: record.metadata ?? {},
+          }));
+        if (embedInputs.length > 0) {
+          try {
+            const embedded = await embedObservationRows(this.options.pool, embedInputs);
+            if (embedded) {
+              const embeddingRepo = new PostgresObservationEmbeddingsRepository(this.options.pool);
+              await Promise.all(embedded.map((value, index) => embeddingRepo.upsert({
+                observationId: embedInputs[index]!.id,
+                ...value,
+              })));
+            }
+          } catch (error) {
+            logger.warn('SYSTEM', 'synced memories saved without vectors; semantic backfill can recover them', {
+              projectId,
+              count: embedInputs.length,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
         for (const item of imported) {
           if (item.outcome === 'created') {
             await this.auditWrite(req, 'memory.sync.import', item.id, projectId, { outcome: item.outcome });
