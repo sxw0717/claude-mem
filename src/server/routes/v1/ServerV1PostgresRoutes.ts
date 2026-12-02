@@ -317,6 +317,67 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       allowLocalDevBypass: this.options.allowLocalDevBypass,
       requiredScopes: ['memories:read'],
     });
+
+    // Cursor pull is the source of truth for saved-memory sync. Realtime
+    // notifications may wake clients later, but reconnect always resumes here.
+    app.get('/v1/changes', baseRead, this.asyncHandler(async (req, res) => {
+      const parsed = z.object({
+        after: z.string().regex(/^\\d{1,19}$/).optional(),
+        limit: z.coerce.number().int().min(1).max(500).optional(),
+      }).safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'ValidationError', issues: parsed.error.issues });
+        return;
+      }
+      const teamId = this.requireTeamId(req, res);
+      if (!teamId) return;
+      const after = parsed.data.after ?? '0';
+      if (after.length === 19 && after > '9223372036854775807') {
+        res.status(400).json({ error: 'ValidationError', message: 'after cursor exceeds the supported range' });
+        return;
+      }
+      const limit = parsed.data.limit ?? 100;
+      const projectId = req.authContext?.projectId ?? null;
+      const params: Array<string | number> = [teamId, after];
+      let projectFilter = '';
+      if (projectId) {
+        params.push(projectId);
+        projectFilter = ` AND project_id = ${params.length}`;
+      }
+      params.push(limit + 1);
+      const result = await this.options.pool.query<{
+        cursor: string;
+        observation_id: string;
+        team_id: string;
+        project_id: string;
+        operation: 'upsert' | 'delete';
+        record: Record<string, unknown>;
+        created_at: Date;
+      }>(
+        `SELECT change_id::text AS cursor, observation_id, team_id, project_id,
+                operation, record, created_at
+         FROM shared_memory_changes
+         WHERE team_id = $1 AND change_id > $2::bigint${projectFilter}
+         ORDER BY change_id ASC
+         LIMIT ${params.length}`,
+        params,
+      );
+      const hasMore = result.rows.length > limit;
+      const changes = result.rows.slice(0, limit).map(row => ({
+        cursor: row.cursor,
+        observationId: row.observation_id,
+        teamId: row.team_id,
+        projectId: row.project_id,
+        operation: row.operation,
+        record: row.record,
+        createdAt: row.created_at.toISOString(),
+      }));
+      res.status(200).json({
+        changes,
+        nextCursor: changes.length > 0 ? changes[changes.length - 1]!.cursor : after,
+        hasMore,
+      });
+    }));
     const baseKeyIssuer = requirePostgresServerAuth(this.options.pool, {
       authMode: this.options.authMode,
       allowLocalDevBypass: this.options.allowLocalDevBypass,
