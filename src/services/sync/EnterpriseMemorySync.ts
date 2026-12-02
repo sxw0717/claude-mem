@@ -186,8 +186,7 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     'AFTER INSERT ON observations',
     'WHEN NEW.origin_device_id IS NULL AND NEW.origin_local_id IS NULL',
     '  AND NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1)',
-    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0
-  AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
+    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0 AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
     'BEGIN',
     '  INSERT INTO enterprise_memory_outbox (local_id, operation, revision, project, remote_id, source_sync_rev, updated_at_epoch, blocked_reason)',
     "  VALUES (NEW.id, 'upsert', COALESCE((SELECT revision FROM enterprise_memory_outbox WHERE local_id = NEW.id), (SELECT revision FROM enterprise_memory_sync_ack WHERE local_id = NEW.id), 0) + 1, NEW.project, NULL, NEW.sync_rev, CAST(strftime('%s', 'now') AS INTEGER) * 1000, NULL)",
@@ -197,8 +196,7 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     'AFTER UPDATE OF project, text, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, metadata ON observations',
     'WHEN OLD.origin_device_id IS NULL AND NEW.origin_device_id IS NULL',
     '  AND (OLD.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1) OR NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1))',
-    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0
-  AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
+    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0 AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
     'BEGIN',
     '  INSERT INTO enterprise_memory_outbox (local_id, operation, revision, project, remote_id, source_sync_rev, updated_at_epoch, blocked_reason)',
     "  VALUES (NEW.id, CASE WHEN NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1) THEN 'upsert' ELSE 'delete' END, COALESCE((SELECT revision FROM enterprise_memory_outbox WHERE local_id = NEW.id), (SELECT revision FROM enterprise_memory_sync_ack WHERE local_id = NEW.id), 0) + 1, NEW.project, NULL, NEW.sync_rev, CAST(strftime('%s', 'now') AS INTEGER) * 1000, NULL)",
@@ -207,8 +205,7 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     'CREATE TRIGGER IF NOT EXISTS enterprise_memory_observations_ad',
     'AFTER DELETE ON observations',
     'WHEN (OLD.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1))',
-    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0
-  AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
+    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0 AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
     'BEGIN',
     '  INSERT INTO enterprise_memory_outbox (local_id, operation, revision, project, remote_id, source_sync_rev, updated_at_epoch, blocked_reason)',
     "  VALUES (OLD.id, 'delete', COALESCE((SELECT revision FROM enterprise_memory_outbox WHERE local_id = OLD.id), (SELECT revision FROM enterprise_memory_sync_ack WHERE local_id = OLD.id), 0) + 1, OLD.project, CASE WHEN OLD.origin_device_id LIKE 'enterprise:%' THEN OLD.origin_local_id ELSE NULL END, OLD.sync_rev, CAST(strftime('%s', 'now') AS INTEGER) * 1000, NULL)",
