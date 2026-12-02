@@ -462,8 +462,25 @@ CREATE INDEX IF NOT EXISTS idx_shared_memory_changes_scope_cursor
 CREATE OR REPLACE FUNCTION server_beta_emit_shared_memory_change()
 RETURNS TRIGGER
 LANGUAGE plpgsql
-AS $
+AS $function$
 BEGIN
+  -- Sequence values are not commit-ordered. Serialize feed writers per team
+  -- until transaction end so a lower cursor cannot commit after a higher one.
+  IF TG_OP = 'DELETE' THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended(OLD.team_id, 0));
+  ELSIF TG_OP = 'UPDATE' AND OLD.team_id IS DISTINCT FROM NEW.team_id THEN
+    PERFORM pg_advisory_xact_lock(LEAST(
+      hashtextextended(OLD.team_id, 0),
+      hashtextextended(NEW.team_id, 0)
+    ));
+    PERFORM pg_advisory_xact_lock(GREATEST(
+      hashtextextended(OLD.team_id, 0),
+      hashtextextended(NEW.team_id, 0)
+    ));
+  ELSE
+    PERFORM pg_advisory_xact_lock(hashtextextended(NEW.team_id, 0));
+  END IF;
+
   IF TG_OP = 'DELETE' THEN
     INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
     VALUES (
@@ -498,8 +515,7 @@ BEGIN
   );
   RETURN NEW;
 END;
-$;
-
+$function$;
 DROP TRIGGER IF EXISTS trg_observations_shared_memory_changes ON observations;
 CREATE TRIGGER trg_observations_shared_memory_changes
 AFTER INSERT OR UPDATE OF team_id, project_id, kind, content, metadata OR DELETE
