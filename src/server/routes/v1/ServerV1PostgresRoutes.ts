@@ -630,7 +630,10 @@ export class ServerV1PostgresRoutes implements RouteHandler {
                  FROM teams t
                  INNER JOIN team_members tm ON tm.team_id = t.id
                  WHERE tm.user_id = $1 AND tm.role = 'owner'
-                   AND (SELECT count(*) FROM team_members owners
+                   AND (SELECT count(*)
+                        FROM team_members owners
+                        INNER JOIN enterprise_users active_owner
+                          ON active_owner.id = owners.user_id AND active_owner.status = 'active'
                         WHERE owners.team_id = t.id AND owners.role = 'owner') = 1
                  FOR UPDATE OF t`,
                 [userId],
@@ -654,8 +657,9 @@ export class ServerV1PostgresRoutes implements RouteHandler {
               );
             }
             await client.query(
-              'INSERT INTO audit_log (id, actor_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6::jsonb)',
-              [randomUUID(), actorId, body.status === 'suspended' ? 'enterprise.user.suspend' : 'enterprise.user.activate',
+              'INSERT INTO audit_log (id, actor_id, api_key_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)',
+              [randomUUID(), actorId, req.authContext?.apiKeyId ?? null,
+                body.status === 'suspended' ? 'enterprise.user.suspend' : 'enterprise.user.activate',
                 'enterprise_user', userId, JSON.stringify({ status: body.status })],
             );
           });
@@ -899,7 +903,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
              FROM team_members tm
              INNER JOIN enterprise_users eu ON eu.id = tm.user_id
              WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'
-             FOR UPDATE OF tm`,
+             FOR UPDATE OF tm, eu`,
             [access.teamId, body.targetUserId],
           );
           if (target.rows.length === 0) {
@@ -1037,7 +1041,8 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             const teamMember = await client.query(
               `SELECT 1 FROM team_members tm
                INNER JOIN enterprise_users eu ON eu.id = tm.user_id
-               WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'`,
+               WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'
+               FOR UPDATE OF tm, eu`,
               [access.teamId, body.userId],
             );
             if (teamMember.rows.length === 0) {
@@ -1155,6 +1160,73 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         return;
       }
       res.status(204).send();
+    }));
+
+    // Rotate one user's project-bound credential without changing
+    // membership. The previous key is revoked in the same transaction that
+    // creates the replacement; the replacement scope follows both roles.
+    app.post('/v1/projects/:projectId/members/:userId/keys/rotate', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = await resolveProjectAdministrator(req, res);
+      if (!access) return;
+      const userId = this.routeParam(req.params.userId);
+      if (!userId || userId === access.actorId) {
+        res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required for key rotation' });
+        return;
+      }
+      const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+      const keyHash = await hashApiKeyAsync(rawKey);
+      const keyPrefix = apiKeyPrefix(rawKey);
+      try {
+        const scopes = await withPostgresTransaction(this.options.pool, async (client) => {
+          const membership = await client.query<{ team_role: string; project_role: string }>(
+            `SELECT tm.role AS team_role, pm.role AS project_role
+             FROM team_members tm
+             INNER JOIN enterprise_users eu ON eu.id = tm.user_id AND eu.status = 'active'
+             INNER JOIN project_members pm
+               ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id AND pm.project_id = $3
+             WHERE tm.team_id = $1 AND tm.user_id = $2
+             FOR UPDATE OF tm, pm, eu`,
+            [access.teamId, userId, access.projectId],
+          );
+          if (membership.rows.length === 0) {
+            throw new AppError('Active team and project membership is required', 404, 'PROJECT_MEMBER_NOT_FOUND');
+          }
+          const role = membership.rows[0]!;
+          const keyScopes = role.team_role === 'viewer' || role.project_role === 'viewer'
+            ? ['memories:read']
+            : ['memories:read', 'memories:write'];
+          await client.query(
+            `UPDATE api_keys SET revoked_at = now(), updated_at = now()
+             WHERE team_id = $1 AND project_id = $2 AND actor_id = $3 AND revoked_at IS NULL`,
+            [access.teamId, access.projectId, userId],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [randomUUID(), keyHash, keyPrefix, access.teamId, access.projectId, userId, JSON.stringify(keyScopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, $5, 'project.member.key.rotate', 'project_member', $6, $7::jsonb)`,
+            [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null,
+              userId, JSON.stringify({ scopes: keyScopes })],
+          );
+          return keyScopes;
+        });
+        res.status(200).json({
+          userId,
+          projectId: access.projectId,
+          apiKey: rawKey,
+          scopes,
+          warning: 'The replacement API key is shown once. The previous project key has been revoked.',
+        });
+      } catch (error) {
+        if (error instanceof AppError) {
+          res.status(error.statusCode).json({ error: error.code, message: error.message });
+          return;
+        }
+        throw error;
+      }
     }));
 
     // Create a project and issue the creator a project-bound key. New
