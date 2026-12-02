@@ -71,8 +71,9 @@ request. Scopes gate access:
 - **Read** endpoints (search, context, recall, usage) require `memories:read`.
 - **Write** endpoints (ingest, key issuance, deletion) require `memories:write`.
 
-Keys are stored as SHA-256 hashes in the `api_keys` table; the raw `cm_...` value
-is shown exactly once, at mint time.
+Keys are stored as salted scrypt hashes in the `api_keys` table (legacy SHA-256
+rows are upgraded after successful verification); the raw `cm_...` value is shown
+exactly once, at mint time.
 
 ## Remote authenticated MCP recall
 
@@ -132,14 +133,30 @@ Two routes turn "I have a server" into "Claude Code is recalling my cloud memory
   request's `Host` is not a valid host[:port], both routes answer
   `400 InvalidHost` (and `POST /v1/keys` mints nothing); set `CLAUDE_MEM_PUBLIC_URL`.
 
-<Warning>
-**First-key bootstrap is the rough edge.** Minting a team's *very first* key still
-needs a session-gated path (a web dashboard), because `POST /v1/keys` itself
-requires a read/write-scoped key. better-auth's `apiKey()` plugin exists but writes to
-a different store than the Postgres `api_keys` these routes authenticate against —
-wiring the better-auth org → team mapping is the remaining piece, and the biggest
-part of the devex work still ahead.
-</Warning>
+<Note>
+A first-admin bootstrap endpoint is available for a new, empty enterprise
+database. It is protected by the out-of-band `CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN`
+and creates the first owner, team, project, memberships, audit record, and
+project-bound API key in one transaction. See
+[Enterprise identity and RBAC](../enterprise/rbac-phase-1.md) for the exact
+bootstrap request and member/project administration API.
+</Note>
+
+### Strict enterprise RBAC
+
+For a single-enterprise deployment, set `CLAUDE_MEM_ENTERPRISE_RBAC=1` on every
+server process after provisioning the first owner. Every request then requires
+a project-bound key whose actor is an active `enterprise_users` record with
+both team and project membership. Viewer membership is read-only, member
+revocation revokes that user's keys, and request-supplied scope identifiers
+cannot widen the verified key's team/project boundary.
+
+The initial identity factor is possession of an individually issued API key.
+The email/name supplied during provisioning are administrator-managed labels,
+not email verification. SSO/OIDC, MFA, SCIM, and browser-session login for the
+Postgres runtime are not part of this API-key-backed phase. Remove the bootstrap
+token from the server environment after the first successful bootstrap.
+</Note>
 
 ## Paid-readiness: rate limiting, quotas, metering
 
