@@ -1,6 +1,6 @@
 # Saved-memory sync contract — Phase 1
 
-Status: server-side durable import and cursor-pull foundation. This is not yet the complete local SQLite sync agent or realtime transport.
+Status: server-side durable import and cursor-pull foundation. The repository already contains a mature local SQLite outbox and cursor-pull engine for its separate CMEM Pro SyncHub protocol; enterprise PostgreSQL is not yet connected to that client.
 
 ## Invariants
 
@@ -65,8 +65,8 @@ Tombstones intentionally have no foreign key to teams/projects so they survive c
 
 ## Not yet implemented
 
-- Local SQLite durable outbox and background push worker.
-- Cursor persistence and apply logic in the local client.
+- The repository already has a mature local SQLite outbox/retry engine (`CloudSync`) and cursor-atomic pull/apply engine (`SyncClient` + `SyncApply`) for the existing CMEM Pro SyncHub protocol. They are not yet wired to this enterprise PostgreSQL protocol. The next step is to adapt/reuse those components rather than build a second generic flusher.
+- Enterprise-specific project credential configuration and client-side mapping/apply logic.
 - Version-aware conflict resolution/merge UI.
 - Feed retention and snapshot bootstrap for a new client.
 - SSE wake-up notifications (cursor pull remains authoritative).
