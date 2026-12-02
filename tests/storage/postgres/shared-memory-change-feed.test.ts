@@ -109,24 +109,30 @@ describe('saved-memory change feed', () => {
         resolveNotification?.(JSON.parse(message.payload));
       }
     };
+    const notifyTeamId = schema;
+    const notifyProjectId = schema + '_project';
+    let notificationTimeout: ReturnType<typeof setTimeout> | null = null;
     try {
+      await pool.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [notifyTeamId, 'Notification Team']);
+      await pool.query('INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)', [notifyProjectId, notifyTeamId, 'Notification Project']);
       listener.on('notification', onNotification);
       await listener.query('LISTEN shared_memory_changes');
       await writer.query('BEGIN');
       await writer.query(
-        `INSERT INTO observations (id, team_id, project_id, kind, content)
-         VALUES ('notify-memory', 'team-1', 'project-1', 'fact', 'committed later')`,
+        'INSERT INTO observations (id, team_id, project_id, kind, content) VALUES ($1, $2, $3, $4, $5)',
+        ['notify-memory', notifyTeamId, notifyProjectId, 'fact', 'committed later'],
       );
       await new Promise(resolve => setTimeout(resolve, 25));
       expect(delivered).toBe(false);
 
       await writer.query('COMMIT');
-      const payload = await Promise.race([
-        notification,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('notification timeout')), 1_000)),
-      ]);
-      expect(payload).toEqual({ teamId: 'team-1', projectId: 'project-1', cursor: '1' });
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        notificationTimeout = setTimeout(() => reject(new Error('notification timeout')), 1_000);
+      });
+      const payload = await Promise.race([notification, timeoutPromise]);
+      expect(payload).toEqual({ teamId: notifyTeamId, projectId: notifyProjectId, cursor: '1' });
     } finally {
+      if (notificationTimeout) clearTimeout(notificationTimeout);
       listener.removeListener('notification', onNotification);
       await writer.query('ROLLBACK').catch(() => {});
       await listener.query('UNLISTEN shared_memory_changes').catch(() => {});
