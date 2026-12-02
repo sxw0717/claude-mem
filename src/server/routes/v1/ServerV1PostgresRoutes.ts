@@ -341,12 +341,15 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       const client = await this.options.pool.connect();
       let closed = false;
       let heartbeat: ReturnType<typeof setInterval> | null = null;
+      let authorizationCheck: ReturnType<typeof setInterval> | null = null;
+      let checkingAuthorization = false;
       let maxLifetime: ReturnType<typeof setTimeout> | null = null;
       let onNotification: (message: { channel?: string; payload?: string }) => void = () => {};
       const cleanup = () => {
         if (closed) return;
         closed = true;
         if (heartbeat) clearInterval(heartbeat);
+        if (authorizationCheck) clearInterval(authorizationCheck);
         if (maxLifetime) clearTimeout(maxLifetime);
         client.removeListener('notification', onNotification);
         void client.query('UNLISTEN shared_memory_changes')
@@ -387,6 +390,49 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       heartbeat = setInterval(() => {
         if (!closed) res.write(': keepalive\n\n');
       }, 15_000);
+      if (req.authContext?.apiKeyId) {
+        authorizationCheck = setInterval(async () => {
+          if (closed || checkingAuthorization) return;
+          checkingAuthorization = true;
+          try {
+            const key = await client.query(
+              `SELECT 1 FROM api_keys
+               WHERE id = $1 AND team_id = $2
+                 AND project_id IS NOT DISTINCT FROM $3
+                 AND revoked_at IS NULL
+                 AND (expires_at IS NULL OR expires_at > now())`,
+              [req.authContext?.apiKeyId, teamId, projectId],
+            );
+            if (key.rows.length === 0) {
+              res.write('event: auth_revoked\ndata: {}\n\n');
+              res.end();
+              return;
+            }
+            const strictRbac = process.env.CLAUDE_MEM_ENTERPRISE_RBAC === '1'
+              || process.env.CLAUDE_MEM_ENTERPRISE_RBAC === 'true';
+            if (strictRbac) {
+              const membership = await client.query(
+                `SELECT 1
+                 FROM team_members tm
+                 INNER JOIN enterprise_users eu ON eu.id = tm.user_id AND eu.status = 'active'
+                 INNER JOIN project_members pm
+                   ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id AND pm.project_id = $3
+                 WHERE tm.team_id = $1 AND tm.user_id = $2`,
+                [teamId, req.authContext?.actorId, projectId],
+              );
+              if (membership.rows.length === 0) {
+                res.write('event: auth_revoked\ndata: {}\n\n');
+                res.end();
+              }
+            }
+          } catch {
+            // Fail closed if authorization can no longer be revalidated.
+            res.end();
+          } finally {
+            checkingAuthorization = false;
+          }
+        }, 30_000);
+      }
       maxLifetime = setTimeout(() => {
         if (closed) return;
         res.write('event: reconnect\ndata: {}\n\n');
