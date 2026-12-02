@@ -123,7 +123,7 @@ export class PostgresTeamsRepository {
   async updateMemberRole(input: {
     teamId: string;
     userId: string;
-    role: Exclude<PostgresTeamRole, 'owner'>;
+    role: PostgresTeamRole;
   }): Promise<PostgresTeamMember | null> {
     if (!isPostgresTeamRole(input.role) || input.role === 'owner') {
       throw new Error('Ownership changes require the dedicated ownership-transfer flow');
