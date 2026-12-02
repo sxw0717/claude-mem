@@ -242,7 +242,7 @@ export class PostgresObservationRepository {
     content: string;
     metadata?: JsonObject;
     createdAt?: Date;
-  }): Promise<{ observation: PostgresObservation; outcome: 'created' | 'unchanged' | 'conflict' }> {
+  }): Promise<{ observation: PostgresObservation | null; outcome: 'created' | 'unchanged' | 'conflict' }> {
     await assertProjectOwnership(this.client, input.projectId, input.teamId);
     const metadata = input.metadata ?? {};
     const row = await queryOne<ObservationRow>(
@@ -274,13 +274,13 @@ export class PostgresObservationRepository {
       teamId: input.teamId,
     });
     if (!existing) {
-      throw new Error('A memory with this stable ID already exists outside the authorized project scope');
+      return { observation: null, outcome: 'conflict' };
     }
     const same = existing.kind === input.kind
       && existing.content === input.content
       && canonicalJson(existing.metadata) === canonicalJson(metadata);
     return {
-      observation: existing,
+      observation: same ? existing : null,
       outcome: same ? 'unchanged' : 'conflict',
     };
   }
