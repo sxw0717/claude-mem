@@ -126,3 +126,19 @@ Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing auth
 ### Next package
 
 Proceed to P1.3 only after the P1.2 authorization tests are green: durable sync of finalized saved memory records, transactional server change feed, stable idempotency keys, tombstones, and cursor-based recovery. Do not enqueue or replay observer inference inputs.
+
+
+### P1.3 saved-memory sync — server foundation implemented
+
+- Added a durable `shared_memory_changes` feed populated by an observation-table trigger in the same transaction as saved-memory insert/update/delete.
+- Added per-team transaction advisory locking around feed writes so sequence cursors cannot advance past a lower cursor that commits later.
+- Added `GET /v1/changes` with project-derived filtering and resumable cursor pagination.
+- Added `POST /v1/projects/:projectId/memories/sync` for batches of already-saved local memories, using stable IDs, idempotent retries, explicit no-overwrite conflicts, and best-effort embeddings.
+- Added PostgreSQL integration tests for insert/update/delete, rollback consistency, scope moves, idempotent import, conflicts, and same-team cursor commit ordering.
+
+### P1.3 remaining
+
+- Local SQLite durable outbox, background sender, and persisted pull cursor/apply logic are not implemented.
+- Conflict review/resolution UI and version-aware overwrite are not implemented; conflicts are reported and never silently applied.
+- Feed retention/compaction, snapshot bootstrap for new clients, SSE wake-ups, and end-to-end offline recovery remain.
+- The new PostgreSQL integration tests have not been executed in this session; CI status remains unverified.
