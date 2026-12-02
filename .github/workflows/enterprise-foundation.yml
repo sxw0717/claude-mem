@@ -16,8 +16,6 @@ on:
       - "scripts/test-lanes.ts"
       - "docs/enterprise/**"
       - ".github/workflows/enterprise-foundation.yml"
-  push:
-    branches: [enterprise/phase-1-foundation]
 
 permissions:
   contents: read
