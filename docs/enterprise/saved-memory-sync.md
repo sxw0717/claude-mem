@@ -57,6 +57,16 @@ Required scope: `memories:read`.
 - Persist the new cursor only after the client has durably applied the complete page.
 - If `hasMore` is true, continue pulling from `nextCursor` until caught up.
 
+### Realtime wake-up stream
+
+`GET /v1/changes/stream` opens a project/team-scoped Server-Sent Events stream.
+
+- The PostgreSQL trigger emits `NOTIFY` only after the transaction commits.
+- The event payload contains only a cursor hint and scope identifiers, never memory content.
+- Clients listen for `advance`, then pull `GET /v1/changes` from their own last durably applied cursor.
+- A malformed/lost notification cannot lose data; cursor pull remains authoritative.
+- The stream sends keepalives, revalidates API-key/read scope and strict-mode membership every 30 seconds, and closes after five minutes so clients reconnect and re-authenticate.
+
 ## Database implementation
 
 `shared_memory_changes` is populated by an `AFTER INSERT / UPDATE / DELETE` trigger on `observations`. The trigger is in the same transaction as the observation mutation. It watches project/team/kind/content/metadata changes, not embedding-only backfills. Moving a record between projects emits a tombstone for the old scope and an upsert for the new scope.
@@ -69,7 +79,7 @@ Tombstones intentionally have no foreign key to teams/projects so they survive c
 - Enterprise-specific project credential configuration and client-side mapping/apply logic.
 - Version-aware conflict resolution/merge UI.
 - Feed retention and snapshot bootstrap for a new client.
-- SSE wake-up notifications (cursor pull remains authoritative).
+- The local client is not yet wired to this enterprise SSE stream; the stream endpoint is implemented, but client reconnect/pull integration remains.
 - End-to-end offline/reconnect tests with real local SQLite and PostgreSQL.
 
 This work must continue to preserve the observer lifecycle: a sync retry is a retry of a saved memory record, never a retry of an unfinished model inference.
