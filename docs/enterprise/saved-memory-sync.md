@@ -1,0 +1,74 @@
+# Saved-memory sync contract — Phase 1
+
+Status: server-side durable import and cursor-pull foundation. This is not yet the complete local SQLite sync agent or realtime transport.
+
+## Invariants
+
+1. Only already-persisted observation/memory records may enter this sync path.
+2. Sync does not call `POST /v1/events`, enqueue generation jobs, or replay observer inputs.
+3. Every imported memory carries a stable source ID. Replaying the same record is idempotent.
+4. Existing shared content is never overwritten implicitly. If a stable ID exists with different content or belongs to another scope, the import reports a conflict.
+5. Every committed observation insert, relevant update, and delete emits a durable feed row in the same PostgreSQL transaction.
+6. Sequence cursors are the source of truth. SSE/WebSocket may later wake clients, but reconnect recovery always uses cursor pull.
+7. Project scope comes from the verified API key and is also checked against the requested project path. A request body cannot widen it.
+
+## Endpoints
+
+### Push finalized local memories
+
+`POST /v1/projects/:projectId/memories/sync`
+
+Required scope: `memories:write`.
+
+Body:
+
+```json
+{
+  "records": [
+    {
+      "id": "stable-local-memory-id",
+      "kind": "fact",
+      "content": "A finalized memory already saved locally",
+      "metadata": { "source": "local-sqlite" },
+      "createdAt": "2026-12-02T07:00:00.000Z"
+    }
+  ]
+}
+```
+
+- Maximum 100 records per request.
+- `teamId` is derived from the authenticated key; it is not accepted from the body.
+- `id` is the idempotency key.
+- Results are `created`, `unchanged`, or `conflict`.
+- Conflicts do not overwrite the canonical row. A caller must retain the local copy and resolve it explicitly.
+- The route does not enqueue inference or generation jobs. The response includes `inferenceQueued: false`.
+
+### Pull saved-memory changes
+
+`GET /v1/changes?after=0&limit=100`
+
+Required scope: `memories:read`.
+
+- `after` is an opaque decimal sequence cursor; use the returned `nextCursor` unchanged on the next request.
+- `limit` is 1–500 (default 100).
+- The server derives team/project filters from the verified key. Project-bound keys never receive sibling-project changes.
+- Each change has `operation: upsert | delete`, stable `observationId`, scope, snapshot/tombstone record, and cursor.
+- Persist the new cursor only after the client has durably applied the complete page.
+- If `hasMore` is true, continue pulling from `nextCursor` until caught up.
+
+## Database implementation
+
+`shared_memory_changes` is populated by an `AFTER INSERT / UPDATE / DELETE` trigger on `observations`. The trigger is in the same transaction as the observation mutation. It watches project/team/kind/content/metadata changes, not embedding-only backfills. Moving a record between projects emits a tombstone for the old scope and an upsert for the new scope.
+
+Tombstones intentionally have no foreign key to teams/projects so they survive cascade deletion of their source scope. Retention/compaction is not enabled yet; do not delete feed rows until a retention policy and minimum active-client cursor strategy exist.
+
+## Not yet implemented
+
+- Local SQLite durable outbox and background push worker.
+- Cursor persistence and apply logic in the local client.
+- Version-aware conflict resolution/merge UI.
+- Feed retention and snapshot bootstrap for a new client.
+- SSE wake-up notifications (cursor pull remains authoritative).
+- End-to-end offline/reconnect tests with real local SQLite and PostgreSQL.
+
+This work must continue to preserve the observer lifecycle: a sync retry is a retry of a saved memory record, never a retry of an unfinished model inference.
