@@ -458,6 +458,8 @@ CREATE TABLE IF NOT EXISTS shared_memory_changes (
 );
 CREATE INDEX IF NOT EXISTS idx_shared_memory_changes_scope_cursor
   ON shared_memory_changes(team_id, project_id, change_id);
+CREATE INDEX IF NOT EXISTS idx_shared_memory_changes_team_cursor
+  ON shared_memory_changes(team_id, change_id);
 
 CREATE OR REPLACE FUNCTION server_beta_emit_shared_memory_change()
 RETURNS TRIGGER
