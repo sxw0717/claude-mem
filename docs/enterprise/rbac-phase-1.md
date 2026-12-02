@@ -10,6 +10,7 @@ Status: initial API-key-backed enterprise identity and team/project authorizatio
 - Viewer role is read-only even if a key still has write scope.
 - Team member APIs: list, add, change role, remove. Adding a member requires a project ID and issues a project-bound API key shown once. A user already in the team can be added to another project.
 - Project provisioning API: `POST /v1/teams/:teamId/projects`, which creates a project, records the creator's project membership, and returns a project-bound key.
+- Atomic ownership transfer: `POST /v1/teams/:teamId/transfer-ownership` promotes an existing active team member, demotes the previous owner to admin, reconciles both users' project memberships, issues a new owner key for a selected project, and writes an audit event in one transaction.
 - Member removal revokes that user's active keys for the team in the same transaction. Role changes update membership and active key scopes.
 - Generic shared-actor read-only key delegation (`POST /v1/keys`) is disabled in strict enterprise RBAC mode to avoid issuing unnamed credentials attributed to the issuer.
 - Membership, project creation, and bootstrap changes are audited.
