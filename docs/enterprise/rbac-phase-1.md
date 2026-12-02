@@ -7,6 +7,7 @@ Status: initial API-key-backed enterprise identity and team/project authorizatio
 - PostgreSQL `enterprise_users`, one-time bootstrap state, and `project_members` schema.
 - `POST /v1/bootstrap`: secret-protected, one-time first-owner provisioning. It creates the first enterprise user, team, project, owner memberships, audit record, and a project-bound owner API key. The bootstrap state row is locked in the same transaction, so parallel bootstrap requests cannot both succeed.
 - `CLAUDE_MEM_ENTERPRISE_RBAC=1`: strict API-key authentication requires an active enterprise user, team membership, and project membership for the verified key actor and scope. Local-dev bypass is disabled in this mode.
+- `POST /v1/teams`: bootstrap enterprise administrator can create additional teams; the endpoint creates the first project, owner memberships, audit row, and project-bound owner key atomically.
 - Viewer role is read-only even if a key still has write scope.
 - Team member APIs: list, add, change role, remove. Adding a member requires a project ID and issues a project-bound API key shown once. A user already in the team can be added to another project.
 - Project provisioning API: `POST /v1/teams/:teamId/projects`, which creates a project, records the creator's project membership, and returns a project-bound key.
@@ -38,7 +39,8 @@ curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/bootstrap" \
 
 4. Save the returned API key securely; it is returned only once.
 5. Enable `CLAUDE_MEM_ENTERPRISE_RBAC=1` on every server process and restart. In this mode, project-bound keys with active team and project membership are mandatory. Existing team-scoped service keys and keys whose `actor_id` is not an enterprise user will be rejected.
-6. Use `POST /v1/teams/:teamId/members` with `email`, `displayName`, `projectId`, and optional `role` to provision a member. Deliver the returned project-bound key to that person through a secure channel.
+6. Use `POST /v1/teams` as the bootstrap enterprise administrator to create additional teams, each with an initial project and owner key.
+7. Use `POST /v1/teams/:teamId/members` with `email`, `displayName`, `projectId`, and optional `role` to provision a member. Deliver the returned project-bound key to that person through a secure channel.
 
 ## Role policy
 
@@ -67,9 +69,9 @@ Do not enable strict enterprise RBAC until the first owner has been bootstrapped
 ## Remaining Phase 1 work
 
 1. SSO/OIDC identity binding and invitation/acceptance lifecycle.
-2. Secure recovery and key rotation; enterprise user suspension endpoint.
+2. SSO/OIDC, MFA, SCIM, invitation acceptance, secure recovery, and key rotation UX.
 3. Per-project role administration and project transfer/deletion workflows.
-4. Integration tests against PostgreSQL for bootstrap concurrency, member lifecycle, key revocation, cross-team/project isolation, and migration from populated deployments.
+4. Expand PostgreSQL integration tests to cover full member lifecycle, all cross-team/project route families, and migration from populated deployments; bootstrap concurrency, strict auth membership checks, and suspension/revocation now have focused tests.
 5. Saved-memory synchronization outbox/cursor protocol, realtime notifications, and reconnect recovery.
 6. Docker/hosted deployment documentation, backups, observability, and full CI validation.
 
