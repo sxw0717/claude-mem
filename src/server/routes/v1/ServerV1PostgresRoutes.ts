@@ -247,6 +247,9 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             const state = await client.query<{ completed_at: Date | null }>(
               'SELECT completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
             );
+            if (state.rows.length === 0) {
+              throw new AppError('Enterprise bootstrap state is missing; refusing unsafe provisioning', 503, 'BOOTSTRAP_STATE_MISSING');
+            }
             if (state.rows[0]?.completed_at) {
               throw new AppError('Enterprise bootstrap has already been completed', 409, 'BOOTSTRAP_ALREADY_COMPLETED');
             }
