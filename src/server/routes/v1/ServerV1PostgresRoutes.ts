@@ -544,6 +544,48 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       res.status(204).send();
     }));
 
+    // Create a project and issue the creator a project-bound key. New
+    // enterprise keys never receive team-wide project access implicitly.
+    app.post('/v1/teams/:teamId/projects', keyIssuerAuth, this.handleCreate(
+      z.object({ name: z.string().min(1).max(120) }),
+      async (req, res, body) => {
+        const access = assertTeamAdministrator(req, res);
+        if (!access) return;
+        const projectId = randomUUID();
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = ['memories:read', 'memories:write'];
+        const keyId = randomUUID();
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          await client.query(
+            'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
+            [projectId, access.teamId, body.name.trim()],
+          );
+          await client.query(
+            'INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, $4)',
+            [projectId, access.teamId, access.actorId, access.role],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [keyId, keyHash, keyPrefix, access.teamId, projectId, access.actorId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id)
+             VALUES ($1, $2, $3, $4, $5, 'project.create', 'project', $6)`,
+            [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, projectId],
+          );
+        });
+        res.status(201).json({
+          project: { id: projectId, teamId: access.teamId, name: body.name.trim() },
+          apiKey: rawKey,
+          scopes,
+          warning: 'The project API key is shown once. Store it securely.',
+        });
+      },
+    ));
+
     // GET /v1/usage — per-kind usage totals for the caller's team this month.
     app.get('/v1/usage', readAuth, this.asyncHandler(async (req, res) => {
       const teamId = this.requireTeamId(req, res);
