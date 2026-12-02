@@ -17,6 +17,7 @@ const INTEGRATION_PATH_PATTERNS: RegExp[] = [
   /\.browser\.test\.ts$/,
   /^tests\/integration\//,
   /^tests\/storage\/postgres\/shared-memory-change-feed\.test\.ts$/,
+  /^tests\/server\/enterprise-(bootstrap|rbac|sse)\.test\.ts$/,
   /^tests\/services\/smart-file-read\//,
 ];
 
