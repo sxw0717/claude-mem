@@ -627,7 +627,10 @@ export class ServerV1PostgresRoutes implements RouteHandler {
                  FROM teams t
                  INNER JOIN team_members tm ON tm.team_id = t.id
                  WHERE tm.user_id = $1 AND tm.role = 'owner'
-                   AND (SELECT count(*) FROM team_members owners
+                   AND (SELECT count(*)
+                        FROM team_members owners
+                        INNER JOIN enterprise_users active_owner
+                          ON active_owner.id = owners.user_id AND active_owner.status = 'active'
                         WHERE owners.team_id = t.id AND owners.role = 'owner') = 1
                  FOR UPDATE OF t`,
                 [userId],
