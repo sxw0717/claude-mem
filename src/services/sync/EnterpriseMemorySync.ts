@@ -645,7 +645,7 @@ export class EnterpriseMemorySync {
           'content_hash = excluded.content_hash, created_at = excluded.created_at, created_at_epoch = excluded.created_at_epoch,',
           'generated_by_model = excluded.generated_by_model, metadata = excluded.metadata, sync_rev = excluded.sync_rev, synced_at = excluded.synced_at',
           'RETURNING id',
-        ].join('\n')).get(
+        ].join('\n')).all(
           memorySessionId,
           localProject,
           text,
@@ -670,7 +670,7 @@ export class EnterpriseMemorySync {
           remoteId,
           '1',
           now,
-        ) as { id: number } | undefined;
+        )[0] as { id: number } | undefined;
 
         if (saved) {
           chromaUpserts.push({

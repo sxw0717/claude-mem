@@ -53,15 +53,15 @@ describe('EnterpriseMemorySync local outbox', () => {
   it('increments revisions for native updates and turns deletes into tombstones', () => {
     const database = createDatabase();
     installEnterpriseMemorySyncSchema(database, '/repo-a');
-    const inserted = database.prepare('INSERT INTO observations (project, type, title, created_at_epoch) VALUES (?, ?, ?, ?) RETURNING id')
-      .get('/repo-a', 'discovery', 'Initial title', 100) as { id: number };
+    const inserted = database.prepare('INSERT INTO observations (project, type, title, created_at_epoch) VALUES (?, ?, ?, ?)')
+      .run('/repo-a', 'discovery', 'Initial title', 100) as { lastInsertRowid: number };
 
-    database.prepare('UPDATE observations SET title = ? WHERE id = ?').run('Updated title', inserted.id);
-    let row = database.prepare('SELECT operation, revision FROM enterprise_memory_outbox WHERE local_id = ?').get(inserted.id) as { operation: string; revision: number };
+    database.prepare('UPDATE observations SET title = ? WHERE id = ?').run('Updated title', inserted.lastInsertRowid);
+    let row = database.prepare('SELECT operation, revision FROM enterprise_memory_outbox WHERE local_id = ?').get(inserted.lastInsertRowid) as { operation: string; revision: number };
     expect(row).toEqual({ operation: 'upsert', revision: 2 });
 
-    database.prepare('DELETE FROM observations WHERE id = ?').run(inserted.id);
-    row = database.prepare('SELECT operation, revision FROM enterprise_memory_outbox WHERE local_id = ?').get(inserted.id) as { operation: string; revision: number };
+    database.prepare('DELETE FROM observations WHERE id = ?').run(inserted.lastInsertRowid);
+    row = database.prepare('SELECT operation, revision FROM enterprise_memory_outbox WHERE local_id = ?').get(inserted.lastInsertRowid) as { operation: string; revision: number };
     expect(row).toEqual({ operation: 'delete', revision: 3 });
   });
 
@@ -69,12 +69,12 @@ describe('EnterpriseMemorySync local outbox', () => {
     const database = createDatabase();
     installEnterpriseMemorySyncSchema(database, '/repo-a');
     const imported = database.prepare(
-      'INSERT INTO observations (project, type, title, origin_device_id, origin_local_id, created_at_epoch) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
-    ).get('/repo-a', 'discovery', 'Shared title', 'enterprise:team-1', 'remote-123', 100) as { id: number };
+      'INSERT INTO observations (project, type, title, origin_device_id, origin_local_id, created_at_epoch) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('/repo-a', 'discovery', 'Shared title', 'enterprise:team-1', 'remote-123', 100) as { lastInsertRowid: number };
 
     expect(database.prepare('SELECT COUNT(*) AS count FROM enterprise_memory_outbox').get()).toEqual({ count: 0 });
-    database.prepare('DELETE FROM observations WHERE id = ?').run(imported.id);
-    const row = database.prepare('SELECT operation, remote_id FROM enterprise_memory_outbox WHERE local_id = ?').get(imported.id) as { operation: string; remote_id: string };
+    database.prepare('DELETE FROM observations WHERE id = ?').run(imported.lastInsertRowid);
+    const row = database.prepare('SELECT operation, remote_id FROM enterprise_memory_outbox WHERE local_id = ?').get(imported.lastInsertRowid) as { operation: string; remote_id: string };
     expect(row).toEqual({ operation: 'delete', remote_id: 'remote-123' });
   });
 
@@ -82,9 +82,9 @@ describe('EnterpriseMemorySync local outbox', () => {
     const database = createDatabase();
     installEnterpriseMemorySyncSchema(database, '/repo-a');
     database.prepare('UPDATE enterprise_memory_sync_state SET applying_remote = 1 WHERE singleton = 1').run();
-    const inserted = database.prepare('INSERT INTO observations (project, type, created_at_epoch) VALUES (?, ?, ?) RETURNING id')
-      .get('/repo-a', 'discovery', 100) as { id: number };
-    database.prepare('DELETE FROM observations WHERE id = ?').run(inserted.id);
+    const inserted = database.prepare('INSERT INTO observations (project, type, created_at_epoch) VALUES (?, ?, ?)')
+      .run('/repo-a', 'discovery', 100) as { lastInsertRowid: number };
+    database.prepare('DELETE FROM observations WHERE id = ?').run(inserted.lastInsertRowid);
     database.prepare('UPDATE enterprise_memory_sync_state SET applying_remote = 0 WHERE singleton = 1').run();
     expect(database.prepare('SELECT COUNT(*) AS count FROM enterprise_memory_outbox').get()).toEqual({ count: 0 });
   });
