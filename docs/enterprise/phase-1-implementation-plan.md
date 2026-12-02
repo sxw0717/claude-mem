@@ -99,7 +99,7 @@ Phase 1 sync must only transfer already-saved records (and explicitly approved m
 
 ## 7. Implementation sequencing
 
-Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing authorization/bootstrap and saved-memory sync contracts on the existing server runtime. Add the transactional change feed before SSE so realtime delivery never becomes the source of truth.
+The sequence above has been implemented in this branch using the existing PostgreSQL, Redis/BullMQ, MCP, and SQLite infrastructure. Do not add a second backend stack. The remaining work is production hardening and the explicitly listed v1 limitations below. The transactional change feed remains the source of truth; SSE is only a wake-up channel.
 
 
 ## 8. Implementation status (2026-12-02)
@@ -128,7 +128,7 @@ Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing auth
 P1.2 has an API-key-backed implementation and P1.3 now connects the local Worker to the enterprise project-scoped endpoints. Remaining production work is SSO/OIDC, conflict resolution, feed retention/snapshot bootstrap, summary synchronization, and operational hardening. Do not enqueue or replay observer inference inputs.
 
 
-### P1.3 saved-memory sync — server foundation implemented
+### P1.3 saved-memory sync — server and local Worker implemented for observations
 
 - Added a durable `shared_memory_changes` feed populated by an observation-table trigger in the same transaction as saved-memory insert/update/delete.
 - Added per-team transaction advisory locking around feed writes so sequence cursors cannot advance past a lower cursor that commits later.
@@ -136,6 +136,7 @@ P1.2 has an API-key-backed implementation and P1.3 now connects the local Worker
 - Added `GET /v1/changes/stream` as a scoped SSE wake-up only; notifications contain cursor hints, are emitted post-commit, and long-lived streams revalidate keys/membership.
 - Added `POST /v1/projects/:projectId/memories/sync` for batches of already-saved local memories, using stable IDs, idempotent retries, explicit no-overwrite conflicts, and best-effort embeddings.
 - Added PostgreSQL integration tests for insert/update/delete, rollback consistency, scope moves, idempotent import, conflicts, and same-team cursor commit ordering.
+- Added the local Worker adapter with a separate SQLite outbox, first-enable backfill, stable opaque IDs, project/server cursor binding, SSE reconnect, periodic cursor-pull fallback, tombstone propagation, local FTS/Chroma indexing, and local project-path redaction.
 
 ### P1.3 remaining
 
