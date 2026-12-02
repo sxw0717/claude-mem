@@ -69,7 +69,7 @@ The Worker exposes GET /api/enterprise-sync/status with configuration state, cur
 - Existing observations for the configured local project are backfilled on first enable.
 - IDs are deterministic opaque hashes of the local device ID and local observation ID.
 - The Worker pushes batches of up to 100 records, listens to the enterprise SSE stream, and retains a 15-second cursor-pull fallback.
-- Imported records are marked with a non-null enterprise origin, indexed in local FTS and Chroma when enabled, and are not re-exported as native observations.
+- Imported records are marked with a non-null enterprise origin, indexed in local FTS and Chroma when enabled, and are not re-exported as native observations. The local project root and raw local metadata are not sent; absolute file references inside the project are converted to relative paths.
 - Deleting an imported shared record creates a remote tombstone. Treat imported shared records as read-only; local edits are not published.
 - Disabling the integration removes its SQLite triggers and stops local outbox collection. Re-enabling restores the triggers.
 

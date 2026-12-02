@@ -81,9 +81,9 @@ describe('EnterpriseMemorySync local outbox', () => {
   it('suppresses tombstones while applying a remote cursor page', () => {
     const database = createDatabase();
     installEnterpriseMemorySyncSchema(database, '/repo-a');
+    database.prepare('UPDATE enterprise_memory_sync_state SET applying_remote = 1 WHERE singleton = 1').run();
     const inserted = database.prepare('INSERT INTO observations (project, type, created_at_epoch) VALUES (?, ?, ?) RETURNING id')
       .get('/repo-a', 'discovery', 100) as { id: number };
-    database.prepare('UPDATE enterprise_memory_sync_state SET applying_remote = 1 WHERE singleton = 1').run();
     database.prepare('DELETE FROM observations WHERE id = ?').run(inserted.id);
     database.prepare('UPDATE enterprise_memory_sync_state SET applying_remote = 0 WHERE singleton = 1').run();
     expect(database.prepare('SELECT COUNT(*) AS count FROM enterprise_memory_outbox').get()).toEqual({ count: 0 });
