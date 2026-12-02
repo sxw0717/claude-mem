@@ -110,7 +110,7 @@ Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing auth
 - Added secret-protected one-time `POST /v1/bootstrap` with transactional first-owner/team/project/key creation and audit.
 - Added opt-in strict authorization via `CLAUDE_MEM_ENTERPRISE_RBAC=1`; it requires a project-bound key and active team + project membership for the verified key actor.
 - Enforced viewer read-only behavior at authentication middleware.
-- Added team member list/add/role-change/removal routes, project creation, project member add/role-change/removal routes, and atomic ownership transfer.
+- Added additional-team provisioning by the bootstrap administrator; team member list/add/role-change/removal routes; project creation and project member list/add/role-change/removal routes; atomic ownership transfer; enterprise user suspension/reactivation; and project-scoped key rotation.
 - Member removal revokes the user's keys for the team; role changes update key scopes; mutations are audited.
 - Added unit tests for role capabilities and middleware membership enforcement.
 
