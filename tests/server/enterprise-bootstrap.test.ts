@@ -325,7 +325,7 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
       headers: { Authorization: `Bearer ${rotated.apiKey}` },
     });
     expect(newKeyRead.status).toBe(200);
-    const newKeyWrite = await fetch(`http://127.0.0.1:${port}/v1/sessions/start`, {
+    const newKeyWrite = await fetch(`http://127.0.0.1:${port}/v1/events`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${rotated.apiKey}`, 'Content-Type': 'application/json' },
       body: '{}',
