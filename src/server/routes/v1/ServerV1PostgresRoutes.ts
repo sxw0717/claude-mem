@@ -978,6 +978,20 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       };
     };
 
+    app.get('/v1/projects/:projectId/members', readAuth, this.asyncHandler(async (req, res) => {
+      const access = await resolveProjectAdministrator(req, res);
+      if (!access) return;
+      const result = await this.options.pool.query(
+        `SELECT eu.id, eu.email, eu.display_name, eu.status, pm.role, pm.created_at
+         FROM project_members pm
+         INNER JOIN enterprise_users eu ON eu.id = pm.user_id
+         WHERE pm.team_id = $1 AND pm.project_id = $2
+         ORDER BY pm.created_at ASC, eu.email ASC`,
+        [access.teamId, access.projectId],
+      );
+      res.status(200).json({ members: result.rows });
+    }));
+
     app.post('/v1/projects/:projectId/members', keyIssuerAuth, this.handleCreate(
       z.object({
         userId: z.string().min(1).max(128),
