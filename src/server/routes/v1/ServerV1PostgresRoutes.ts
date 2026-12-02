@@ -566,6 +566,13 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         const keyId = randomUUID();
         await withPostgresTransaction(this.options.pool, async (client) => {
           await client.query('SELECT id FROM teams WHERE id = $1 FOR UPDATE', [access.teamId]);
+          const currentOwners = await client.query<{ user_id: string }>(
+            "SELECT user_id FROM team_members WHERE team_id = $1 AND role = 'owner' FOR UPDATE",
+            [access.teamId],
+          );
+          if (currentOwners.rows.length !== 1 || currentOwners.rows[0]?.user_id !== access.actorId) {
+            throw new AppError('Team ownership changed; reload permissions before retrying', 409, 'OWNER_CHANGED');
+          }
           const target = await client.query(
             `SELECT tm.user_id
              FROM team_members tm
