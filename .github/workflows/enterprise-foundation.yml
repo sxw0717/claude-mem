@@ -1,0 +1,58 @@
+name: Enterprise foundation checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/server/middleware/**"
+      - "src/server/routes/v1/ServerV1PostgresRoutes.ts"
+      - "src/storage/postgres/**"
+      - "tests/server/postgres-api-key-salted.test.ts"
+      - "tests/storage/postgres/**"
+      - "scripts/test-lanes.ts"
+      - "docs/enterprise/**"
+      - ".github/workflows/enterprise-foundation.yml"
+  push:
+    branches: [enterprise/phase-1-foundation]
+
+permissions:
+  contents: read
+
+jobs:
+  typecheck-and-rbac:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck:root
+      - run: bun run test:lanes:check
+      - run: bun test tests/server/postgres-api-key-salted.test.ts tests/storage/postgres/teams-rbac.test.ts
+
+  postgres-change-feed:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: claude_mem_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d claude_mem_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CLAUDE_MEM_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/claude_mem_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bun test tests/storage/postgres/shared-memory-change-feed.test.ts
