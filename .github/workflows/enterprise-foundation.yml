@@ -63,4 +63,7 @@ jobs:
         with:
           bun-version: latest
       - run: bun install --frozen-lockfile
-      - run: bun test tests/server/enterprise-bootstrap.test.ts tests/server/enterprise-rbac.test.ts tests/server/enterprise-sse.test.ts tests/storage/postgres/shared-memory-change-feed.test.ts
+      - run: bun test tests/server/enterprise-bootstrap.test.ts
+      - run: bun test tests/server/enterprise-rbac.test.ts
+      - run: bun test tests/server/enterprise-sse.test.ts
+      - run: bun test tests/storage/postgres/shared-memory-change-feed.test.ts
