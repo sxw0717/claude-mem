@@ -643,6 +643,185 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       },
     ));
 
+    const resolveProjectAdministrator = async (req: Request, res: Response): Promise<{
+      teamId: string;
+      projectId: string;
+      actorId: string;
+      teamRole: 'owner' | 'admin' | 'member' | 'viewer';
+      projectRole: 'owner' | 'admin' | 'member' | 'viewer';
+    } | null> => {
+      const projectId = this.routeParam(req.params.projectId);
+      const auth = req.authContext;
+      if (!projectId || !auth?.teamId || !auth.actorId || auth.projectId !== projectId) {
+        res.status(404).json({ error: 'NotFound', message: 'Project not found' });
+        return null;
+      }
+      if (!auth.teamRole || !auth.projectRole) {
+        res.status(403).json({ error: 'Forbidden', message: 'Verified project membership is required' });
+        return null;
+      }
+      if (!['owner', 'admin'].includes(auth.teamRole) && !['owner', 'admin'].includes(auth.projectRole)) {
+        res.status(403).json({ error: 'Forbidden', message: 'Project owner or admin membership is required' });
+        return null;
+      }
+      const project = await this.options.pool.query(
+        'SELECT id FROM projects WHERE id = $1 AND team_id = $2',
+        [projectId, auth.teamId],
+      );
+      if (project.rows.length === 0) {
+        res.status(404).json({ error: 'NotFound', message: 'Project not found' });
+        return null;
+      }
+      return {
+        teamId: auth.teamId,
+        projectId,
+        actorId: auth.actorId,
+        teamRole: auth.teamRole,
+        projectRole: auth.projectRole,
+      };
+    };
+
+    app.post('/v1/projects/:projectId/members', keyIssuerAuth, this.handleCreate(
+      z.object({
+        userId: z.string().min(1).max(128),
+        role: z.enum(['admin', 'member', 'viewer']).default('member'),
+      }),
+      async (req, res, body) => {
+        const access = await resolveProjectAdministrator(req, res);
+        if (!access) return;
+        if (body.role === 'admin' && access.teamRole !== 'owner' && access.projectRole !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only a team or project owner can grant project admin role' });
+          return;
+        }
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const teamMember = await client.query(
+              `SELECT 1 FROM team_members tm
+               INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+               WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'`,
+              [access.teamId, body.userId],
+            );
+            if (teamMember.rows.length === 0) {
+              throw new AppError('User must be an active member of this team first', 404, 'TEAM_MEMBER_NOT_FOUND');
+            }
+            const inserted = await client.query(
+              `INSERT INTO project_members (project_id, team_id, user_id, role)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (project_id, user_id) DO NOTHING
+               RETURNING user_id`,
+              [access.projectId, access.teamId, body.userId, body.role],
+            );
+            if (inserted.rows.length === 0) {
+              throw new AppError('User already belongs to this project', 409, 'PROJECT_MEMBER_ALREADY_EXISTS');
+            }
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+              [randomUUID(), keyHash, keyPrefix, access.teamId, access.projectId, body.userId, JSON.stringify(scopes)],
+            );
+            await client.query(
+              `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+               VALUES ($1, $2, $3, $4, $5, 'project.member.add', 'project_member', $6, $7::jsonb)`,
+              [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null, body.userId, JSON.stringify({ role: body.role })],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+        res.status(201).json({
+          userId: body.userId,
+          projectId: access.projectId,
+          role: body.role,
+          apiKey: rawKey,
+          scopes,
+          warning: 'The project API key is shown once. Deliver it securely to the user.',
+        });
+      },
+    ));
+
+    app.patch('/v1/projects/:projectId/members/:userId', keyIssuerAuth, this.handleCreate(
+      z.object({ role: z.enum(['admin', 'member', 'viewer']) }),
+      async (req, res, body) => {
+        const access = await resolveProjectAdministrator(req, res);
+        if (!access) return;
+        if (body.role === 'admin' && access.teamRole !== 'owner' && access.projectRole !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only a team or project owner can grant project admin role' });
+          return;
+        }
+        const userId = this.routeParam(req.params.userId);
+        if (!userId || userId === access.actorId) {
+          res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required' });
+          return;
+        }
+        const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
+        const changed = await withPostgresTransaction(this.options.pool, async (client) => {
+          const result = await client.query(
+            `UPDATE project_members SET role = $3, updated_at = now()
+             WHERE project_id = $1 AND user_id = $2 AND role <> 'owner'
+             RETURNING user_id`,
+            [access.projectId, userId, body.role],
+          );
+          if (result.rows.length === 0) return false;
+          await client.query(
+            `UPDATE api_keys SET scopes = $4::jsonb, updated_at = now()
+             WHERE team_id = $1 AND project_id = $2 AND actor_id = $3 AND revoked_at IS NULL`,
+            [access.teamId, access.projectId, userId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, $5, 'project.member.role.update', 'project_member', $6, $7::jsonb)`,
+            [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null, userId, JSON.stringify({ role: body.role })],
+          );
+          return true;
+        });
+        if (!changed) {
+          res.status(404).json({ error: 'NotFound', message: 'Project member not found or is project owner' });
+          return;
+        }
+        res.status(200).json({ userId, projectId: access.projectId, role: body.role, scopes });
+      },
+    ));
+
+    app.delete('/v1/projects/:projectId/members/:userId', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = await resolveProjectAdministrator(req, res);
+      if (!access) return;
+      const userId = this.routeParam(req.params.userId);
+      if (!userId || userId === access.actorId) {
+        res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required' });
+        return;
+      }
+      const removed = await withPostgresTransaction(this.options.pool, async (client) => {
+        const result = await client.query(
+          "DELETE FROM project_members WHERE project_id = $1 AND user_id = $2 AND role <> 'owner' RETURNING user_id",
+          [access.projectId, userId],
+        );
+        if (result.rows.length === 0) return false;
+        await client.query(
+          'UPDATE api_keys SET revoked_at = now(), updated_at = now() WHERE team_id = $1 AND project_id = $2 AND actor_id = $3 AND revoked_at IS NULL',
+          [access.teamId, access.projectId, userId],
+        );
+        await client.query(
+          `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id)
+           VALUES ($1, $2, $3, $4, $5, 'project.member.remove', 'project_member', $6)`,
+          [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null, userId],
+        );
+        return true;
+      });
+      if (!removed) {
+        res.status(404).json({ error: 'NotFound', message: 'Project member not found or is project owner' });
+        return;
+      }
+      res.status(204).send();
+    }));
+
     // Create a project and issue the creator a project-bound key. New
     // enterprise keys never receive team-wide project access implicitly.
     app.post('/v1/teams/:teamId/projects', keyIssuerAuth, this.handleCreate(
