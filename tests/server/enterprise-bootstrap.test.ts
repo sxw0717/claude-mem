@@ -280,4 +280,57 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     expect(status.rows[0].status).toBe('active');
   });
 
+  it('rotates a project member key atomically and preserves viewer read-only scope', async () => {
+    const boot = await provision('test-only-enterprise-bootstrap-token-32chars');
+    const owner = await boot.json() as { team: { id: string }; project: { id: string }; apiKey: string };
+    const addMember = await fetch(`http://127.0.0.1:${port}/v1/teams/${owner.team.id}/members`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${owner.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'viewer-rotation@example.test',
+        displayName: 'Viewer Rotation',
+        projectId: owner.project.id,
+        role: 'viewer',
+      }),
+    });
+    expect(addMember.status).toBe(201);
+    const member = await addMember.json() as { member: { id: string }; apiKey: string };
+
+    const rotate = await fetch(
+      `http://127.0.0.1:${port}/v1/projects/${owner.project.id}/members/${member.member.id}/keys/rotate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${owner.apiKey}` },
+      },
+    );
+    expect(rotate.status).toBe(200);
+    const rotated = await rotate.json() as { apiKey: string; scopes: string[] };
+    expect(rotated.scopes).toEqual(['memories:read']);
+
+    const keyRows = await pool.query(
+      'SELECT key_hash, scopes, revoked_at FROM api_keys WHERE actor_id = $1 AND team_id = $2 AND project_id = $3 ORDER BY created_at',
+      [member.member.id, owner.team.id, owner.project.id],
+    );
+    expect(keyRows.rows).toHaveLength(2);
+    expect(keyRows.rows[0].revoked_at).not.toBeNull();
+    expect(keyRows.rows[1].revoked_at).toBeNull();
+    expect(keyRows.rows[1].scopes).toEqual(['memories:read']);
+    expect(await verifyRawKeyAgainstStoredHashAsync(rotated.apiKey, keyRows.rows[1].key_hash)).toBe(true);
+
+    const oldKeyRead = await fetch(`http://127.0.0.1:${port}/v1/changes`, {
+      headers: { Authorization: `Bearer ${member.apiKey}` },
+    });
+    expect(oldKeyRead.status).toBe(403);
+    const newKeyRead = await fetch(`http://127.0.0.1:${port}/v1/changes`, {
+      headers: { Authorization: `Bearer ${rotated.apiKey}` },
+    });
+    expect(newKeyRead.status).toBe(200);
+    const newKeyWrite = await fetch(`http://127.0.0.1:${port}/v1/sessions/start`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rotated.apiKey}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(newKeyWrite.status).toBe(403);
+  });
+
 });
