@@ -33,7 +33,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck:root
       - run: bun run test:lanes:check
-      - run: bun test tests/server/postgres-api-key-salted.test.ts tests/storage/postgres/teams-rbac.test.ts
+      - run: bun test tests/server/postgres-api-key-salted.test.ts
+      - run: bun test tests/storage/postgres/teams-rbac.test.ts
 
   postgres-enterprise-and-change-feed:
     runs-on: ubuntu-latest
