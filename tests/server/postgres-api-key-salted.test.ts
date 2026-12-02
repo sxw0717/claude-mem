@@ -322,7 +322,7 @@ describe('postgres API key storage (#2541 salted scrypt)', () => {
     }): Promise<{ status: number; nextCalled: boolean; context?: Request['authContext'] }> {
       const rawKey = `cmem_enterprise-rbac-${input.role ?? 'missing'}-${input.requiredScopes.join('-')}-0123456789`;
       const { pool } = mockPool([
-        { match: isPrefixLookup, rows: [saltedRow(rawKey, { actor_id: 'user-1', project_id: 'project-1' })] },
+        { match: isPrefixLookup, rows: [saltedRow(rawKey, { actor_id: 'user-1', project_id: 'project-1', scopes: ['memories:read', 'memories:write'] })] },
         {
           match: sql => /FROM team_members tm/.test(sql),
           rows: input.role ? [{ team_role: input.role, project_role: input.role }] : [],
