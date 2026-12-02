@@ -11,6 +11,7 @@ Status: initial API-key-backed enterprise identity and team/project authorizatio
 - Team member APIs: list, add, change role, remove. Adding a member requires a project ID and issues a project-bound API key shown once. A user already in the team can be added to another project.
 - Project provisioning API: `POST /v1/teams/:teamId/projects`, which creates a project, records the creator's project membership, and returns a project-bound key.
 - Atomic ownership transfer: `POST /v1/teams/:teamId/transfer-ownership` promotes an existing active team member, demotes the previous owner to admin, reconciles both users' project memberships, issues a new owner key for a selected project, and writes an audit event in one transaction.
+- Project member APIs: `POST /v1/projects/:projectId/members`, `PATCH /v1/projects/:projectId/members/:userId`, and `DELETE /v1/projects/:projectId/members/:userId` support adding existing team users to a project, changing project roles, and revoking that project's keys.
 - Member removal revokes that user's active keys for the team in the same transaction. Role changes update membership and active key scopes.
 - Generic shared-actor read-only key delegation (`POST /v1/keys`) is disabled in strict enterprise RBAC mode to avoid issuing unnamed credentials attributed to the issuer.
 - Membership, project creation, and bootstrap changes are audited.
@@ -54,7 +55,7 @@ The effective write decision requires both team and project roles to be non-view
 - The current identity factor is possession of an individually issued API key. `adminEmail` and member email are administrator-provisioned labels; this API does not verify email ownership.
 - SSO/OIDC, MFA, SCIM provisioning, invitation acceptance, password/session login for the PostgreSQL runtime, recovery, and key rotation UX are not implemented.
 - Project creation currently issues a project-bound key to the creator. To grant another existing team member access to that project, call the team member add endpoint again with that project's ID; a separate key is returned.
-- Project role changes currently apply to that user's project memberships in the team. A dedicated per-project role editing endpoint is still needed.
+- Team-level role changes apply to all of that user's project memberships; the project member API can then set individual project roles.
 - Existing databases with teams should not use first-admin bootstrap; it intentionally refuses a non-empty team database. A secure migration/claim procedure for existing deployments remains necessary.
 - This does not create cross-enterprise multi-tenancy. One database/deployment is one enterprise boundary.
 
