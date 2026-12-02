@@ -339,9 +339,9 @@ describe('postgres API key storage (#2541 salted scrypt)', () => {
         header: (name: string) => name.toLowerCase() === 'authorization' ? `Bearer ${rawKey}` : undefined,
       } as unknown as Request;
       const res = {
-        setHeader: () => res,
-        status: (code: number) => { status = code; return res; },
-        json: () => res,
+        setHeader: () => undefined,
+        status: (code: number) => { status = code; return { json: () => undefined }; },
+        json: () => undefined,
       } as unknown as Response;
       try {
         await requirePostgresServerAuth(pool, { requiredScopes: input.requiredScopes })(
