@@ -40,7 +40,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createRecallMcpServer, type RecallBackend } from '../../mcp/recall-mcp-server.js';
 import { serverUsageGuards } from '../../middleware/usage-guards.js';
 import { PostgresUsageRepository } from '../../../storage/postgres/usage.js';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { apiKeyPrefix, hashApiKeyAsync } from '../../auth/api-key-hash.js';
 import { PostgresServerSessionsRepository, type PostgresServerSession } from '../../../storage/postgres/server-sessions.js';
@@ -208,6 +208,101 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     // an inbound X-Request-Id header) so registering it multiple times for
     // overlapping route trees would still produce one canonical id per req.
     app.use('/v1', requestIdMiddleware());
+    // One-time enterprise bootstrap. The provisioning token is configured out of band
+    // and never accepted from query/body parameters. The singleton row is locked
+    // inside the transaction so simultaneous requests cannot create two owners.
+    app.post('/v1/bootstrap', this.handleCreate(
+      z.object({
+        adminEmail: z.string().email().max(320),
+        adminName: z.string().min(1).max(120),
+        teamName: z.string().min(1).max(120),
+        projectName: z.string().min(1).max(120),
+      }),
+      async (req, res, body) => {
+        const expectedToken = process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN ?? '';
+        const suppliedToken = req.header('x-enterprise-bootstrap-token') ?? '';
+        if (expectedToken.length < 32) {
+          res.status(503).json({ error: 'BootstrapDisabled', message: 'Configure a random bootstrap token of at least 32 characters before provisioning' });
+          return;
+        }
+        const expectedDigest = createHash('sha256').update(expectedToken).digest();
+        const suppliedDigest = createHash('sha256').update(suppliedToken).digest();
+        if (!timingSafeEqual(expectedDigest, suppliedDigest)) {
+          res.status(403).json({ error: 'Forbidden', message: 'Invalid bootstrap token' });
+          return;
+        }
+
+        const userId = randomUUID();
+        const teamId = randomUUID();
+        const projectId = randomUUID();
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const email = body.adminEmail.trim().toLowerCase();
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const state = await client.query<{ completed_at: Date | null }>(
+              'SELECT completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+            );
+            if (state.rows[0]?.completed_at) {
+              throw new AppError('Enterprise bootstrap has already been completed', 409, 'BOOTSTRAP_ALREADY_COMPLETED');
+            }
+            const existingTeams = await client.query('SELECT 1 FROM teams LIMIT 1');
+            if (existingTeams.rows.length > 0) {
+              throw new AppError('This database already contains teams; use the existing administrative provisioning path', 409, 'BOOTSTRAP_DATABASE_NOT_EMPTY');
+            }
+            await client.query(
+              'INSERT INTO enterprise_users (id, email, display_name) VALUES ($1, $2, $3)',
+              [userId, email, body.adminName.trim()],
+            );
+            await client.query(
+              'INSERT INTO teams (id, name) VALUES ($1, $2)',
+              [teamId, body.teamName.trim()],
+            );
+            await client.query(
+              "INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, 'owner')",
+              [teamId, userId],
+            );
+            await client.query(
+              'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
+              [projectId, teamId, body.projectName.trim()],
+            );
+            const keyId = randomUUID();
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+              [keyId, keyHash, keyPrefix, teamId, projectId, userId, JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+            );
+            await client.query(
+              `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+               VALUES ($1, $2, $3, $4, $5, 'enterprise.bootstrap', 'enterprise', $6, $7::jsonb)`,
+              [randomUUID(), teamId, projectId, userId, keyId, teamId, JSON.stringify({ adminEmail: email })],
+            );
+            await client.query(
+              `UPDATE enterprise_bootstrap_state
+               SET completed_at = now(), admin_user_id = $1, team_id = $2, project_id = $3
+               WHERE singleton = TRUE`,
+              [userId, teamId, projectId],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+        res.status(201).json({
+          admin: { id: userId, email, displayName: body.adminName.trim(), role: 'owner' },
+          team: { id: teamId, name: body.teamName.trim() },
+          project: { id: projectId, name: body.projectName.trim() },
+          apiKey: rawKey,
+          scopes: ['memories:read', 'memories:write', 'admin:team'],
+          warning: 'The API key is shown once. Store it securely; rotate it if it is lost.',
+        });
+      },
+    ));
+
     const baseWrite = requirePostgresServerAuth(this.options.pool, {
       authMode: this.options.authMode,
       allowLocalDevBypass: this.options.allowLocalDevBypass,
