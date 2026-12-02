@@ -100,3 +100,29 @@ Phase 1 sync must only transfer already-saved records (and explicitly approved m
 ## 7. Implementation sequencing
 
 Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing authorization/bootstrap and saved-memory sync contracts on the existing server runtime. Add the transactional change feed before SSE so realtime delivery never becomes the source of truth.
+
+
+## 8. Implementation status (2026-12-02)
+
+### P1.2 identity and authorization — initial API-key-backed foundation implemented
+
+- Added PostgreSQL enterprise user, one-time bootstrap state, and project membership tables.
+- Added secret-protected one-time `POST /v1/bootstrap` with transactional first-owner/team/project/key creation and audit.
+- Added opt-in strict authorization via `CLAUDE_MEM_ENTERPRISE_RBAC=1`; it requires a project-bound key and active team + project membership for the verified key actor.
+- Enforced viewer read-only behavior at authentication middleware.
+- Added team member list/add/role-change/removal routes, project creation, and atomic ownership transfer.
+- Member removal revokes the user's keys for the team; role changes update key scopes; mutations are audited.
+- Added unit tests for role capabilities and middleware membership enforcement.
+
+### P1.2 remaining before production sign-off
+
+- This is API-key identity, not SSO/OIDC. Email values are admin-provisioned labels and are not verified.
+- Invitation acceptance, MFA, SCIM, account recovery, key rotation UX, and enterprise-user suspension are not implemented.
+- Existing populated deployments need a reviewed claim/migration procedure; bootstrap intentionally refuses a database that already has teams.
+- Project role editing is currently team-wide for a member; fine-grained per-project role updates remain.
+- PostgreSQL integration tests for concurrent bootstrap, team lifecycle, ownership transfer, revocation, and cross-project isolation remain to be run/added.
+- CI status has not yet been observed for this draft PR; do not merge until typecheck, build, and the full test lanes pass.
+
+### Next package
+
+Proceed to P1.3 only after the P1.2 authorization tests are green: durable sync of finalized saved memory records, transactional server change feed, stable idempotency keys, tombstones, and cursor-based recovery. Do not enqueue or replay observer inference inputs.
