@@ -149,7 +149,8 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     '  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),',
     "  cursor TEXT NOT NULL DEFAULT '0',",
     '  local_project TEXT NOT NULL,',
-    '  applying_remote INTEGER NOT NULL DEFAULT 0 CHECK (applying_remote IN (0, 1))',
+    '  applying_remote INTEGER NOT NULL DEFAULT 0 CHECK (applying_remote IN (0, 1)),',
+    '  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))',
     ');',
     'CREATE TABLE IF NOT EXISTS enterprise_memory_sync_ack (',
     '  local_id INTEGER PRIMARY KEY,',
@@ -176,15 +177,17 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     throw new Error('Enterprise sync local project changed; disable and explicitly reconfigure this project before continuing');
   }
   db.prepare(
-    'INSERT OR IGNORE INTO enterprise_memory_sync_state (singleton, cursor, local_project, applying_remote) VALUES (1, ?, ?, 0)',
+    'INSERT OR IGNORE INTO enterprise_memory_sync_state (singleton, cursor, local_project, applying_remote, enabled) VALUES (1, ?, ?, 0, 1)',
   ).run('0', localProject);
+  db.prepare('UPDATE enterprise_memory_sync_state SET enabled = 1 WHERE singleton = 1').run();
 
   db.exec([
     'CREATE TRIGGER IF NOT EXISTS enterprise_memory_observations_ai',
     'AFTER INSERT ON observations',
     'WHEN NEW.origin_device_id IS NULL AND NEW.origin_local_id IS NULL',
     '  AND NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1)',
-    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0',
+    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0
+  AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
     'BEGIN',
     '  INSERT INTO enterprise_memory_outbox (local_id, operation, revision, project, remote_id, source_sync_rev, updated_at_epoch, blocked_reason)',
     "  VALUES (NEW.id, 'upsert', COALESCE((SELECT revision FROM enterprise_memory_outbox WHERE local_id = NEW.id), (SELECT revision FROM enterprise_memory_sync_ack WHERE local_id = NEW.id), 0) + 1, NEW.project, NULL, NEW.sync_rev, CAST(strftime('%s', 'now') AS INTEGER) * 1000, NULL)",
@@ -194,7 +197,8 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     'AFTER UPDATE OF project, text, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, metadata ON observations',
     'WHEN OLD.origin_device_id IS NULL AND NEW.origin_device_id IS NULL',
     '  AND (OLD.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1) OR NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1))',
-    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0',
+    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0
+  AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
     'BEGIN',
     '  INSERT INTO enterprise_memory_outbox (local_id, operation, revision, project, remote_id, source_sync_rev, updated_at_epoch, blocked_reason)',
     "  VALUES (NEW.id, CASE WHEN NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1) THEN 'upsert' ELSE 'delete' END, COALESCE((SELECT revision FROM enterprise_memory_outbox WHERE local_id = NEW.id), (SELECT revision FROM enterprise_memory_sync_ack WHERE local_id = NEW.id), 0) + 1, NEW.project, NULL, NEW.sync_rev, CAST(strftime('%s', 'now') AS INTEGER) * 1000, NULL)",
@@ -203,7 +207,8 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     'CREATE TRIGGER IF NOT EXISTS enterprise_memory_observations_ad',
     'AFTER DELETE ON observations',
     'WHEN (OLD.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1))',
-    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0',
+    '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0
+  AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
     'BEGIN',
     '  INSERT INTO enterprise_memory_outbox (local_id, operation, revision, project, remote_id, source_sync_rev, updated_at_epoch, blocked_reason)',
     "  VALUES (OLD.id, 'delete', COALESCE((SELECT revision FROM enterprise_memory_outbox WHERE local_id = OLD.id), (SELECT revision FROM enterprise_memory_sync_ack WHERE local_id = OLD.id), 0) + 1, OLD.project, CASE WHEN OLD.origin_device_id LIKE 'enterprise:%' THEN OLD.origin_local_id ELSE NULL END, OLD.sync_rev, CAST(strftime('%s', 'now') AS INTEGER) * 1000, NULL)",
@@ -220,6 +225,14 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     'WHERE o.project = ? AND o.origin_device_id IS NULL',
     '  AND (a.local_id IS NULL OR a.source_sync_rev IS NOT o.sync_rev)',
   ].join('\n')).run(localProject);
+}
+
+export function disableEnterpriseMemorySync(db: Database): void {
+  const exists = db.prepare(
+    "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'enterprise_memory_sync_state'",
+  ).get() as { present: number } | undefined;
+  if (!exists) return;
+  db.prepare('UPDATE enterprise_memory_sync_state SET enabled = 0, applying_remote = 0 WHERE singleton = 1').run();
 }
 
 export function enterpriseMemorySyncConfigFromEnv(
@@ -289,6 +302,7 @@ export class EnterpriseMemorySync {
     this.timer = null;
     this.streamAbort?.abort();
     this.streamAbort = null;
+    disableEnterpriseMemorySync(this.db);
   }
 
   status(): Record<string, unknown> {

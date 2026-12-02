@@ -20,7 +20,7 @@ import { parseRetentionDays } from '../../shared/retention-days.js';
 import type { DBSession } from '../worker-types.js';
 import { ensureLocalDeviceIdentity } from '../sync/local-device-identity.js';
 import { SyncRecoveryReader } from '../sync/SyncRecoveryReader.js';
-import { EnterpriseMemorySync, enterpriseMemorySyncConfigFromEnv } from '../sync/EnterpriseMemorySync.js';
+import { EnterpriseMemorySync, disableEnterpriseMemorySync, enterpriseMemorySyncConfigFromEnv } from '../sync/EnterpriseMemorySync.js';
 import { initializeConflictRecoverySchema, SyncConflictRecovery } from '../sync/SyncConflictRecovery.js';
 
 export class DatabaseManager {
@@ -144,13 +144,16 @@ export class DatabaseManager {
         this.chromaSync,
       );
       this.enterpriseMemorySync.start();
-    } else if (
+    } else {
+      disableEnterpriseMemorySync(this.db);
+      if (
       process.env.CLAUDE_MEM_ENTERPRISE_SYNC_URL ||
       process.env.CLAUDE_MEM_ENTERPRISE_SYNC_API_KEY ||
       process.env.CLAUDE_MEM_ENTERPRISE_SYNC_PROJECT_ID ||
       process.env.CLAUDE_MEM_ENTERPRISE_SYNC_LOCAL_PROJECT
     ) {
       logger.warn('DB', 'Enterprise sync configuration is incomplete; sync remains disabled');
+      }
     }
 
     purgeLinkedToolUses(this.db, parseRetentionDays(settings.CLAUDE_MEM_TOOL_USES_RETENTION_DAYS));
