@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import pg from 'pg';
 import { bootstrapServerPostgresSchema } from '../../../src/storage/postgres/schema.js';
 import { PostgresObservationRepository } from '../../../src/storage/postgres/observations.js';
+import { SharedMemoryNotificationHub } from '../../../src/server/realtime/SharedMemoryNotificationHub.js';
 import { createIsolatedSchema, dropSchema, poolForSchema } from '../../sdk/pg-isolation.js';
 
 const databaseUrl = process.env.CLAUDE_MEM_TEST_POSTGRES_URL;
@@ -138,6 +139,34 @@ describe('saved-memory change feed', () => {
       await listener.query('UNLISTEN shared_memory_changes').catch(() => {});
       listener.release();
       writer.release();
+    }
+  });
+
+
+  it('multiplexes committed change notifications through the shared listener hub', async () => {
+    const hub = new SharedMemoryNotificationHub(pool);
+    let notificationTimeout: ReturnType<typeof setTimeout> | null = null;
+    let unsubscribe = () => {};
+    try {
+      const notice = new Promise<{ teamId: string; projectId: string; cursor: string }>(resolve => {
+        void hub.subscribe(resolve).then(stop => { unsubscribe = stop; });
+      });
+      // Wait for LISTEN registration before committing the source mutation.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      await pool.query(
+        `INSERT INTO observations (id, team_id, project_id, kind, content)
+         VALUES ('hub-memory', 'team-1', 'project-1', 'fact', 'wake the subscribers')`,
+      );
+      const timeout = new Promise<never>((_, reject) => {
+        notificationTimeout = setTimeout(() => reject(new Error('shared listener notification timeout')), 1_000);
+      });
+      await expect(Promise.race([notice, timeout])).resolves.toEqual({
+        teamId: 'team-1', projectId: 'project-1', cursor: '1',
+      });
+    } finally {
+      if (notificationTimeout) clearTimeout(notificationTimeout);
+      unsubscribe();
+      hub.close();
     }
   });
 
