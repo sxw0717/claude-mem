@@ -1,36 +1,71 @@
-# RBAC foundation — Phase 1
+# Enterprise identity and RBAC — Phase 1
 
-This change is the first RBAC foundation layer, not a claim that end-user login or membership enforcement is complete.
+Status: initial API-key-backed enterprise identity and team/project authorization foundation. This is not SSO/OIDC.
 
-## What is implemented
+## Implemented
 
-- The Postgres API-key verifier now copies the verified `actor_id` into the trusted request auth context.
-- Audit attribution reuses that verified context instead of performing a second database lookup.
-- Newly delegated read-only API keys preserve the caller's actor identity. Legacy keys without an actor fall back to their key ID.
-- The team repository now exposes member lookup/listing, role updates and member removal.
-- Role capabilities are explicit: owner/admin can manage membership; owner/admin/member can write; all four roles can read.
-- Ordinary role updates and removals cannot demote or delete an owner. Ownership transfer needs its own atomic workflow.
+- PostgreSQL `enterprise_users`, one-time bootstrap state, and `project_members` schema.
+- `POST /v1/bootstrap`: secret-protected, one-time first-owner provisioning. It creates the first enterprise user, team, project, owner memberships, audit record, and a project-bound owner API key. The bootstrap state row is locked in the same transaction, so parallel bootstrap requests cannot both succeed.
+- `CLAUDE_MEM_ENTERPRISE_RBAC=1`: strict API-key authentication requires an active enterprise user, team membership, and project membership for the verified key actor and scope. Local-dev bypass is disabled in this mode.
+- Viewer role is read-only even if a key still has write scope.
+- Team member APIs: list, add, change role, remove. Adding a member requires a project ID and issues a project-bound API key shown once. A user already in the team can be added to another project.
+- Project provisioning API: `POST /v1/teams/:teamId/projects`, which creates a project, records the creator's project membership, and returns a project-bound key.
+- Member removal revokes that user's active keys for the team in the same transaction. Role changes update membership and active key scopes.
+- Membership, project creation, and bootstrap changes are audited.
+- Team owner cannot be demoted or removed by ordinary member operations. Only the owner can grant the team-admin role.
 
-## Important security boundary
+## First deployment
 
-The current Postgres API-key auth flow does not authenticate a human user: `AuthContext.userId` remains null. `actorId` is a trusted API-key attribution value, not proof of an employee identity. Existing API-key issuance may still use service actors. Therefore this commit does **not** yet enforce `team_members` on every memory request and must not be described as complete employee-level RBAC.
+1. Configure a cryptographically random bootstrap token of at least 32 characters as `CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN`. Keep it out of source control and logs.
+2. Start the PostgreSQL server so schema bootstrap runs.
+3. Call the one-time endpoint:
 
-Before enabling employee membership enforcement, the next implementation step must add a first-admin bootstrap and a real identity binding (for example SSO/OIDC subject → stable internal user ID), then authorize each request against team membership and project membership. The bootstrap must be one-time, secret-protected, audited and disabled after use. Do not infer a human identity from a client-supplied header or request body.
+```sh
+curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/bootstrap" \
+  -H "Content-Type: application/json" \
+  -H "X-Enterprise-Bootstrap-Token: $CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN" \
+  -d '{
+    "adminEmail": "admin@example.com",
+    "adminName": "Enterprise Admin",
+    "teamName": "Engineering",
+    "projectName": "Shared Engineering"
+  }'
+```
+
+4. Save the returned API key securely; it is returned only once.
+5. Enable `CLAUDE_MEM_ENTERPRISE_RBAC=1` on every server process and restart. In this mode, project-bound keys with active team and project membership are mandatory. Existing team-scoped service keys and keys whose `actor_id` is not an enterprise user will be rejected.
+6. Use `POST /v1/teams/:teamId/members` with `email`, `displayName`, `projectId`, and optional `role` to provision a member. Deliver the returned project-bound key to that person through a secure channel.
 
 ## Role policy
 
-| Role | Read team memories | Write team memories | Manage members/projects |
+| Role | Read project memories | Write project memories | Manage team members/projects |
 |---|---:|---:|---:|
 | owner | yes | yes | yes |
 | admin | yes | yes | yes |
 | member | yes | yes | no |
 | viewer | yes | no | no |
 
-Project-scoped API keys remain constrained by the project ID on the verified key. Team-scoped keys remain constrained by the team ID on the verified key. Request parameters must never widen either scope.
+The effective write decision requires both team and project roles to be non-viewer. Team membership does not imply access to every project: the API key must be project-bound and the actor must also have a row in `project_members`.
 
-## Next work
+## Identity limitations and next security work
 
-1. One-time first-owner bootstrap and user identity mapping.
-2. Team membership management API with owner/admin checks.
-3. Project-level role/visibility policy and revocation tests.
-4. Only then enable membership checks for memory read/write endpoints by default.
+- The current identity factor is possession of an individually issued API key. `adminEmail` and member email are administrator-provisioned labels; this API does not verify email ownership.
+- SSO/OIDC, MFA, SCIM provisioning, invitation acceptance, password/session login for the PostgreSQL runtime, recovery, and key rotation UX are not implemented.
+- Project creation currently issues a project-bound key to the creator. To grant another existing team member access to that project, call the team member add endpoint again with that project's ID; a separate key is returned.
+- Project role changes currently apply to that user's project memberships in the team. A dedicated per-project role editing endpoint is still needed.
+- Existing databases with teams should not use first-admin bootstrap; it intentionally refuses a non-empty team database. A secure migration/claim procedure for existing deployments remains necessary.
+- This does not create cross-enterprise multi-tenancy. One database/deployment is one enterprise boundary.
+
+## Operational warning
+
+Do not enable strict enterprise RBAC until the first owner has been bootstrapped and their project-bound API key has been stored. Keep the bootstrap token secret; after successful bootstrap, the database state permanently rejects a second bootstrap. Removing the environment token after bootstrap is recommended.
+
+## Remaining Phase 1 work
+
+1. SSO/OIDC identity binding and invitation/acceptance lifecycle.
+2. Secure recovery and key rotation; enterprise user suspension endpoint.
+3. Per-project role administration and project transfer/deletion workflows.
+4. Integration tests against PostgreSQL for bootstrap concurrency, member lifecycle, key revocation, cross-team/project isolation, and migration from populated deployments.
+5. Saved-memory synchronization outbox/cursor protocol, realtime notifications, and reconnect recovery.
+6. Docker/hosted deployment documentation, backups, observability, and full CI validation.
+
