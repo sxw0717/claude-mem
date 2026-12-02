@@ -619,6 +619,25 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             if (target.rows.length === 0) {
               throw new AppError('Enterprise user not found', 404, 'ENTERPRISE_USER_NOT_FOUND');
             }
+            if (body.status === 'suspended') {
+              const soleOwner = await client.query<{ team_id: string }>(
+                `SELECT t.id AS team_id
+                 FROM teams t
+                 INNER JOIN team_members tm ON tm.team_id = t.id
+                 WHERE tm.user_id = $1 AND tm.role = 'owner'
+                   AND (SELECT count(*) FROM team_members owners
+                        WHERE owners.team_id = t.id AND owners.role = 'owner') = 1
+                 FOR UPDATE OF t`,
+                [userId],
+              );
+              if (soleOwner.rows.length > 0) {
+                throw new AppError(
+                  'Transfer team ownership before suspending this user',
+                  409,
+                  'USER_IS_SOLE_TEAM_OWNER',
+                );
+              }
+            }
             await client.query(
               'UPDATE enterprise_users SET status = $2, updated_at = now() WHERE id = $1',
               [userId, body.status],
