@@ -20,7 +20,14 @@ export class CloudSyncRoutes extends BaseRouteHandler {
 
   setupRoutes(app: express.Application): void {
     app.get('/api/sync/status', this.handleGetStatus.bind(this));
+    app.get('/api/enterprise-sync/status', this.handleGetEnterpriseStatus.bind(this));
   }
+
+  private handleGetEnterpriseStatus = this.wrapHandler(async (_req: Request, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    const enterpriseSync = this.dbManager.getEnterpriseMemorySync();
+    res.json(enterpriseSync ? enterpriseSync.status() : { configured: false });
+  });
 
   private handleGetStatus = this.wrapHandler(async (_req: Request, res: Response): Promise<void> => {
     const cloudSync = this.dbManager.getCloudSync();
