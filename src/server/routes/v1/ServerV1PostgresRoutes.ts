@@ -400,6 +400,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
                WHERE id = $1 AND team_id = $2
                  AND project_id IS NOT DISTINCT FROM $3
                  AND revoked_at IS NULL
+                 AND scopes @> '[\"memories:read\"]'::jsonb
                  AND (expires_at IS NULL OR expires_at > now())`,
               [req.authContext?.apiKeyId, teamId, projectId],
             );
