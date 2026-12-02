@@ -111,6 +111,44 @@ describe('saved-memory change feed', () => {
     expect(observations.rows).toHaveLength(0);
   });
 
+  it('serializes same-team feed writers so cursors follow commit order', async () => {
+    const first = await pool.connect();
+    const second = await pool.connect();
+    let secondSettled = false;
+    try {
+      await first.query('BEGIN');
+      await second.query('BEGIN');
+      await first.query(
+        `INSERT INTO observations (id, team_id, project_id, kind, content)
+         VALUES ('first-transaction', 'team-1', 'project-1', 'fact', 'first')`,
+      );
+      const pendingSecond = second.query(
+        `INSERT INTO observations (id, team_id, project_id, kind, content)
+         VALUES ('second-transaction', 'team-1', 'project-1', 'fact', 'second')`,
+      ).then(() => { secondSettled = true; });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(secondSettled).toBe(false);
+
+      await first.query('COMMIT');
+      await pendingSecond;
+      await second.query('COMMIT');
+
+      const changes = await pool.query(
+        'SELECT observation_id, change_id::text AS cursor FROM shared_memory_changes ORDER BY change_id',
+      );
+      expect(changes.rows.map(row => row.observation_id)).toEqual([
+        'first-transaction',
+        'second-transaction',
+      ]);
+      expect(changes.rows.map(row => row.cursor)).toEqual(['1', '2']);
+    } finally {
+      await first.query('ROLLBACK').catch(() => {});
+      await second.query('ROLLBACK').catch(() => {});
+      first.release();
+      second.release();
+    }
+  });
+
   it('emits a tombstone under the old scope when a saved memory changes project', async () => {
     await pool.query("INSERT INTO projects (id, team_id, name) VALUES ('project-2', 'team-1', 'Second')");
     await pool.query(
