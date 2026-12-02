@@ -16,6 +16,7 @@ export const SERVER_POSTGRES_TABLES = [
   'enterprise_bootstrap_state',
   'team_members',
   'project_members',
+  'shared_memory_changes',
   'api_keys',
   'audit_log',
   'server_sessions',
@@ -442,6 +443,69 @@ CREATE TABLE IF NOT EXISTS observations (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   FOREIGN KEY (project_id, team_id) REFERENCES projects(id, team_id) ON DELETE CASCADE
 );
+
+-- Durable feed of committed memory mutations. It contains only saved
+-- observation records, never raw agent events or inference inputs. No foreign
+-- keys are used here so delete tombstones survive project/team deletion.
+CREATE TABLE IF NOT EXISTS shared_memory_changes (
+  change_id BIGSERIAL PRIMARY KEY,
+  observation_id TEXT NOT NULL,
+  team_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
+  record JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_shared_memory_changes_scope_cursor
+  ON shared_memory_changes(team_id, project_id, change_id);
+
+CREATE OR REPLACE FUNCTION server_beta_emit_shared_memory_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
+    VALUES (
+      OLD.id, OLD.team_id, OLD.project_id, 'delete',
+      jsonb_build_object('id', OLD.id, 'teamId', OLD.team_id, 'projectId', OLD.project_id, 'deletedAt', now())
+    );
+    RETURN OLD;
+  END IF;
+
+  IF TG_OP = 'UPDATE'
+     AND (OLD.team_id IS DISTINCT FROM NEW.team_id OR OLD.project_id IS DISTINCT FROM NEW.project_id) THEN
+    INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
+    VALUES (
+      OLD.id, OLD.team_id, OLD.project_id, 'delete',
+      jsonb_build_object('id', OLD.id, 'teamId', OLD.team_id, 'projectId', OLD.project_id, 'deletedAt', now())
+    );
+  END IF;
+
+  INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
+  VALUES (
+    NEW.id, NEW.team_id, NEW.project_id, 'upsert',
+    jsonb_build_object(
+      'id', NEW.id,
+      'teamId', NEW.team_id,
+      'projectId', NEW.project_id,
+      'kind', NEW.kind,
+      'content', NEW.content,
+      'metadata', NEW.metadata,
+      'createdAt', NEW.created_at,
+      'updatedAt', NEW.updated_at
+    )
+  );
+  RETURN NEW;
+END;
+$;
+
+DROP TRIGGER IF EXISTS trg_observations_shared_memory_changes ON observations;
+CREATE TRIGGER trg_observations_shared_memory_changes
+AFTER INSERT OR UPDATE OF team_id, project_id, kind, content, metadata OR DELETE
+ON observations
+FOR EACH ROW
+EXECUTE FUNCTION server_beta_emit_shared_memory_change();
 
 CREATE TABLE IF NOT EXISTS observation_sources (
   id TEXT PRIMARY KEY,
