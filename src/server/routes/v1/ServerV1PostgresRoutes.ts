@@ -606,6 +606,13 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         expiresInDays: z.number().int().positive().max(365).optional(),
       }),
       async (req, res, body) => {
+        if (process.env.CLAUDE_MEM_ENTERPRISE_RBAC === '1' || process.env.CLAUDE_MEM_ENTERPRISE_RBAC === 'true') {
+          res.status(403).json({
+            error: 'Forbidden',
+            message: 'Enterprise RBAC disables shared-actor key delegation. Provision a named user or project key instead.',
+          });
+          return;
+        }
         const teamId = this.requireTeamId(req, res);
         if (!teamId) return;
         const mcpUrl = mcpConnectUrl(req);
