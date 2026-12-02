@@ -178,7 +178,7 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     );
     expect(keyAfterReactivate.rows.every(row => row.revoked_at !== null)).toBe(true);
 
-    const memberRequest = await fetch(`http://127.0.0.1:${port}/v1/info`, {
+    const memberRequest = await fetch(`http://127.0.0.1:${port}/v1/changes`, {
       headers: { Authorization: `Bearer ${member.apiKey}` },
     });
     expect(memberRequest.status).toBe(403);
