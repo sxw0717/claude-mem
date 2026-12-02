@@ -3,7 +3,7 @@ import path from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { ParsedObservation } from '../../sdk/parser.js';
 import { logger } from '../../utils/logger.js';
-import { emitContextInvalidation } from '../shared/context-invalidation.js';
+import { emitContextInvalidation } from '../../shared/context-invalidation.js';
 import type { SessionStore } from '../sqlite/SessionStore.js';
 import type { ChromaSync } from './ChromaSync.js';
 
@@ -277,7 +277,7 @@ export class EnterpriseMemorySync {
     this.timer.unref?.();
     void this.syncOnce();
     void this.listenForChanges();
-    logger.info('ENTERPRISE_SYNC', 'Enterprise memory sync started', {
+    logger.info('DB', 'Enterprise memory sync started', {
       projectId: this.config.projectId,
       localProject: this.config.localProject,
     });
@@ -333,7 +333,7 @@ export class EnterpriseMemorySync {
       this.lastError = null;
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : 'sync_failed';
-      logger.warn('ENTERPRISE_SYNC', 'Enterprise memory sync pass failed', {
+      logger.warn('DB', 'Enterprise memory sync pass failed', {
         projectId: this.config.projectId,
         error: this.lastError,
       });
@@ -643,7 +643,7 @@ export class EnterpriseMemorySync {
     for (const id of chromaDeletes) {
       try { await this.chromaSync?.deleteRowDocuments('observation', id); }
       catch (error) {
-        logger.warn('ENTERPRISE_SYNC', 'Local vector cleanup remains pending', {
+        logger.warn('DB', 'Local vector cleanup remains pending', {
           observationId: id,
           error: error instanceof Error ? error.message : 'chroma_delete_failed',
         });
@@ -662,7 +662,7 @@ export class EnterpriseMemorySync {
           true,
         );
       } catch (error) {
-        logger.warn('ENTERPRISE_SYNC', 'Local vector indexing remains pending', {
+        logger.warn('DB', 'Local vector indexing remains pending', {
           observationId: item.id,
           error: error instanceof Error ? error.message : 'chroma_index_failed',
         });
