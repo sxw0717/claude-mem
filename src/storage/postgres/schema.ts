@@ -3,7 +3,7 @@
 import { logger } from '../../utils/logger.js';
 import type { PostgresQueryable } from './utils.js';
 
-export const SERVER_POSTGRES_SCHEMA_VERSION = 1;
+export const SERVER_POSTGRES_SCHEMA_VERSION = 2;
 
 // Phase 1b (cmem-sdk rename): the TS constant is renamed but the table-name
 // strings remain on `server_beta_*` since they are persisted DDL identifiers.
@@ -114,7 +114,7 @@ async function applyPhase1Migration(client: PostgresQueryable): Promise<void> {
       VALUES ($1, $2)
       ON CONFLICT (version) DO NOTHING
     `,
-    [SERVER_POSTGRES_SCHEMA_VERSION, 'phase 1 postgres observation storage foundation']
+    [SERVER_POSTGRES_SCHEMA_VERSION, 'enterprise identity, RBAC and saved-memory sync foundation']
   );
 }
 
