@@ -601,6 +601,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           res.status(400).json({ error: 'ValidationError', message: 'A different enterprise userId is required' });
           return;
         }
+        let previousStatus: 'active' | 'suspended' = 'active';
         try {
           await withPostgresTransaction(this.options.pool, async (client) => {
             const state = await client.query<{ admin_user_id: string | null }>(
@@ -612,13 +613,14 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             if (state.rows[0]?.admin_user_id === userId) {
               throw new AppError('The bootstrap administrator cannot be suspended through this endpoint', 409, 'BOOTSTRAP_ADMIN_PROTECTED');
             }
-            const target = await client.query<{ id: string }>(
-              'SELECT id FROM enterprise_users WHERE id = $1 FOR UPDATE',
+            const target = await client.query<{ id: string; status: 'active' | 'suspended' }>(
+              'SELECT id, status FROM enterprise_users WHERE id = $1 FOR UPDATE',
               [userId],
             );
             if (target.rows.length === 0) {
               throw new AppError('Enterprise user not found', 404, 'ENTERPRISE_USER_NOT_FOUND');
             }
+            previousStatus = target.rows[0]!.status;
             if (body.status === 'suspended') {
               const soleOwner = await client.query<{ team_id: string }>(
                 `SELECT t.id AS team_id
@@ -665,7 +667,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           userId,
           status: body.status,
           credentialsRevoked: body.status === 'suspended',
-          reactivationRequiresNewKey: body.status === 'active',
+          reactivationRequiresNewKey: body.status === 'active' && previousStatus === 'suspended',
         });
       },
     ));
