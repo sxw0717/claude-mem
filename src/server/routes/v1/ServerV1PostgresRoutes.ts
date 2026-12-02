@@ -318,9 +318,23 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       requiredScopes: ['memories:read'],
     });
 
+    const baseKeyIssuer = requirePostgresServerAuth(this.options.pool, {
+      authMode: this.options.authMode,
+      allowLocalDevBypass: this.options.allowLocalDevBypass,
+      requiredScopes: ['memories:read', 'memories:write'],
+    });
+    // Paid-readiness guards, all opt-in via env so default behavior is unchanged
+    // (empty array → readAuth/writeAuth are just the base auth). Express accepts
+    // a middleware array wherever a single handler goes, so the per-route
+    // registrations below need no changes. Order after auth: rate limit → quota
+    // → meter, so the request is counted only once it's admitted.
+    const writeAuth: RequestHandler[] = [baseWrite, ...serverUsageGuards(this.options.pool, { write: true })];
+    const readAuth: RequestHandler[] = [baseRead, ...serverUsageGuards(this.options.pool)];
+    const keyIssuerAuth: RequestHandler[] = [baseKeyIssuer, ...serverUsageGuards(this.options.pool, { write: true })];
+
     // Cursor pull is the source of truth for saved-memory sync. Realtime
     // notifications may wake clients later, but reconnect always resumes here.
-    app.get('/v1/changes', baseRead, this.asyncHandler(async (req, res) => {
+    app.get('/v1/changes', readAuth, this.asyncHandler(async (req, res) => {
       const parsed = z.object({
         after: z.string().regex(/^\d{1,19}$/).optional(),
         limit: z.coerce.number().int().min(1).max(500).optional(),
@@ -375,19 +389,6 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         hasMore,
       });
     }));
-    const baseKeyIssuer = requirePostgresServerAuth(this.options.pool, {
-      authMode: this.options.authMode,
-      allowLocalDevBypass: this.options.allowLocalDevBypass,
-      requiredScopes: ['memories:read', 'memories:write'],
-    });
-    // Paid-readiness guards, all opt-in via env so default behavior is unchanged
-    // (empty array → readAuth/writeAuth are just the base auth). Express accepts
-    // a middleware array wherever a single handler goes, so the per-route
-    // registrations below need no changes. Order after auth: rate limit → quota
-    // → meter, so the request is counted only once it's admitted.
-    const writeAuth: RequestHandler[] = [baseWrite, ...serverUsageGuards(this.options.pool, { write: true })];
-    const readAuth: RequestHandler[] = [baseRead, ...serverUsageGuards(this.options.pool)];
-    const keyIssuerAuth: RequestHandler[] = [baseKeyIssuer, ...serverUsageGuards(this.options.pool, { write: true })];
 
     const assertTeamAdministrator = (req: Request, res: Response): { teamId: string; actorId: string; role: 'owner' | 'admin' } | null => {
       const teamId = this.routeParam(req.params.teamId);
