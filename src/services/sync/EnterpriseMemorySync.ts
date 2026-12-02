@@ -164,12 +164,14 @@ export function deriveEnterpriseMemoryId(deviceId: string, localId: number): str
  * does not reuse SyncHub's outbox: the two cloud destinations have independent
  * acknowledgement, conflict and deletion semantics.
  */
-export function installEnterpriseMemorySyncSchema(db: Database, localProject: string): void {
+export function installEnterpriseMemorySyncSchema(db: Database, localProject: string, remoteProjectId = 'test-project', remoteBaseUrl = 'https://enterprise.test'): void {
   db.exec([
     'CREATE TABLE IF NOT EXISTS enterprise_memory_sync_state (',
     '  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),',
     "  cursor TEXT NOT NULL DEFAULT '0',",
     '  local_project TEXT NOT NULL,',
+    '  remote_project_id TEXT NOT NULL,',
+    '  remote_base_url TEXT NOT NULL,',
     '  applying_remote INTEGER NOT NULL DEFAULT 0 CHECK (applying_remote IN (0, 1)),',
     '  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))',
     ');',
@@ -195,16 +197,33 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
   if (!stateColumns.some(column => column.name === 'enabled')) {
     db.exec('ALTER TABLE enterprise_memory_sync_state ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))');
   }
+  if (!stateColumns.some(column => column.name === 'remote_project_id')) {
+    db.exec("ALTER TABLE enterprise_memory_sync_state ADD COLUMN remote_project_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!stateColumns.some(column => column.name === 'remote_base_url')) {
+    db.exec("ALTER TABLE enterprise_memory_sync_state ADD COLUMN remote_base_url TEXT NOT NULL DEFAULT ''");
+  }
 
   const existing = db.prepare(
-    'SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1',
-  ).get() as { local_project: string } | undefined;
+    'SELECT local_project, remote_project_id, remote_base_url, cursor FROM enterprise_memory_sync_state WHERE singleton = 1',
+  ).get() as { local_project: string; remote_project_id: string; remote_base_url: string; cursor: string } | undefined;
   if (existing && existing.local_project !== localProject) {
     throw new Error('Enterprise sync local project changed; disable and explicitly reconfigure this project before continuing');
   }
+  if (existing && (!existing.remote_project_id || !existing.remote_base_url)) {
+    const ackCount = (db.prepare('SELECT COUNT(*) AS count FROM enterprise_memory_sync_ack').get() as { count: number }).count;
+    const outboxCount = (db.prepare('SELECT COUNT(*) AS count FROM enterprise_memory_outbox').get() as { count: number }).count;
+    if (existing.cursor !== '0' || ackCount > 0 || outboxCount > 0) {
+      throw new Error('Enterprise sync remote scope cannot be inferred from existing state; explicitly reset or migrate the local sync state');
+    }
+    db.prepare('UPDATE enterprise_memory_sync_state SET remote_project_id = ?, remote_base_url = ? WHERE singleton = 1')
+      .run(remoteProjectId, remoteBaseUrl);
+  } else if (existing && (existing.remote_project_id !== remoteProjectId || existing.remote_base_url !== remoteBaseUrl)) {
+    throw new Error('Enterprise sync remote project or server changed; explicitly reset or migrate the local sync state');
+  }
   db.prepare(
-    'INSERT OR IGNORE INTO enterprise_memory_sync_state (singleton, cursor, local_project, applying_remote, enabled) VALUES (1, ?, ?, 0, 1)',
-  ).run('0', localProject);
+    'INSERT OR IGNORE INTO enterprise_memory_sync_state (singleton, cursor, local_project, remote_project_id, remote_base_url, applying_remote, enabled) VALUES (1, ?, ?, ?, ?, 0, 1)',
+  ).run('0', localProject, remoteProjectId, remoteBaseUrl);
   db.prepare('UPDATE enterprise_memory_sync_state SET enabled = 1 WHERE singleton = 1').run();
 
   db.exec([
@@ -315,7 +334,7 @@ export class EnterpriseMemorySync {
     private readonly chromaSync: ChromaSync | null = null,
   ) {
     if (!deviceId) throw new Error('Enterprise memory sync requires a stable local device ID');
-    installEnterpriseMemorySyncSchema(db, config.localProject);
+    installEnterpriseMemorySyncSchema(db, config.localProject, config.projectId, config.baseUrl);
   }
 
   start(): void {
