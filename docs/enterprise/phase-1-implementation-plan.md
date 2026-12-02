@@ -138,7 +138,7 @@ Proceed to P1.3 only after the P1.2 authorization tests are green: durable sync 
 
 ### P1.3 remaining
 
-- Local SQLite durable outbox, background sender, and persisted pull cursor/apply logic are not implemented.
+- The repository already has a mature local SQLite outbox/retry engine (`CloudSync`) and cursor-atomic pull/apply engine (`SyncClient` + `SyncApply`) for the separate CMEM Pro SyncHub protocol. The enterprise PostgreSQL API is not yet wired to those components; adapt/reuse them rather than create a second flusher.
 - Conflict review/resolution UI and version-aware overwrite are not implemented; conflicts are reported and never silently applied.
 - Feed retention/compaction, snapshot bootstrap for new clients, SSE wake-ups, and end-to-end offline recovery remain.
 - The new PostgreSQL integration tests have not been executed in this session; CI status remains unverified.
