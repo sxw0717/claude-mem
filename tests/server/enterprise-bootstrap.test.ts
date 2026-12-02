@@ -225,4 +225,43 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     expect(await verifyRawKeyAgainstStoredHashAsync(body.apiKey, key.rows[0].key_hash)).toBe(true);
   });
 
+  it('requires ownership transfer before suspending a sole team owner', async () => {
+    const boot = await provision('test-only-enterprise-bootstrap-token-32chars');
+    const owner = await boot.json() as {
+      admin: { id: string };
+      team: { id: string };
+      project: { id: string };
+      apiKey: string;
+    };
+    const addMember = await fetch(`http://127.0.0.1:${port}/v1/teams/${owner.team.id}/members`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${owner.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'future-owner@example.test',
+        displayName: 'Future Owner',
+        projectId: owner.project.id,
+        role: 'member',
+      }),
+    });
+    expect(addMember.status).toBe(201);
+    const member = await addMember.json() as { member: { id: string } };
+
+    const transfer = await fetch(`http://127.0.0.1:${port}/v1/teams/${owner.team.id}/transfer-ownership`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${owner.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetUserId: member.member.id, projectId: owner.project.id }),
+    });
+    expect(transfer.status).toBe(200);
+
+    const suspend = await fetch(`http://127.0.0.1:${port}/v1/enterprise/users/${member.member.id}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${owner.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'suspended' }),
+    });
+    expect(suspend.status).toBe(409);
+    expect(await suspend.json()).toMatchObject({ error: 'USER_IS_SOLE_TEAM_OWNER' });
+    const status = await pool.query('SELECT status FROM enterprise_users WHERE id = $1', [member.member.id]);
+    expect(status.rows[0].status).toBe('active');
+  });
+
 });
