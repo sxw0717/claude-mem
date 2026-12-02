@@ -544,6 +544,98 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       res.status(204).send();
     }));
 
+    app.post('/v1/teams/:teamId/transfer-ownership', keyIssuerAuth, this.handleCreate(
+      z.object({
+        targetUserId: z.string().min(1).max(128),
+        projectId: z.string().min(1).max(128),
+      }),
+      async (req, res, body) => {
+        const access = assertTeamAdministrator(req, res);
+        if (!access) return;
+        if (access.role !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only the current team owner can transfer ownership' });
+          return;
+        }
+        if (body.targetUserId === access.actorId) {
+          res.status(400).json({ error: 'ValidationError', message: 'The new owner must be a different user' });
+          return;
+        }
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const keyId = randomUUID();
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          await client.query('SELECT id FROM teams WHERE id = $1 FOR UPDATE', [access.teamId]);
+          const target = await client.query(
+            `SELECT tm.user_id
+             FROM team_members tm
+             INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+             WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'
+             FOR UPDATE OF tm`,
+            [access.teamId, body.targetUserId],
+          );
+          if (target.rows.length === 0) {
+            throw new AppError('The new owner must already be an active member of this team', 404, 'TARGET_MEMBER_NOT_FOUND');
+          }
+          const project = await client.query(
+            'SELECT id FROM projects WHERE id = $1 AND team_id = $2',
+            [body.projectId, access.teamId],
+          );
+          if (project.rows.length === 0) {
+            throw new AppError('Project not found in this team', 404, 'PROJECT_NOT_FOUND');
+          }
+          await client.query(
+            "UPDATE team_members SET role = 'admin', updated_at = now() WHERE team_id = $1 AND user_id = $2 AND role = 'owner'",
+            [access.teamId, access.actorId],
+          );
+          await client.query(
+            "UPDATE team_members SET role = 'owner', updated_at = now() WHERE team_id = $1 AND user_id = $2",
+            [access.teamId, body.targetUserId],
+          );
+          await client.query(
+            `INSERT INTO project_members (project_id, team_id, user_id, role)
+             SELECT id, team_id, $2, 'admin' FROM projects WHERE team_id = $1
+             ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'admin', updated_at = now()`,
+            [access.teamId, access.actorId],
+          );
+          await client.query(
+            `INSERT INTO project_members (project_id, team_id, user_id, role)
+             SELECT id, team_id, $2, 'owner' FROM projects WHERE team_id = $1
+             ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'owner', updated_at = now()`,
+            [access.teamId, body.targetUserId],
+          );
+          await client.query(
+            `UPDATE api_keys SET scopes = $3::jsonb, updated_at = now()
+             WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL`,
+            [access.teamId, access.actorId, JSON.stringify(['memories:read', 'memories:write'])],
+          );
+          await client.query(
+            `UPDATE api_keys SET scopes = $3::jsonb, updated_at = now()
+             WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL`,
+            [access.teamId, body.targetUserId, JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [keyId, keyHash, keyPrefix, access.teamId, body.projectId, body.targetUserId, JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, $5, 'team.owner.transfer', 'team_member', $6, $7::jsonb)`,
+            [randomUUID(), access.teamId, body.projectId, access.actorId, req.authContext?.apiKeyId ?? null, body.targetUserId, JSON.stringify({ previousOwnerId: access.actorId })],
+          );
+        });
+        res.status(200).json({
+          newOwnerId: body.targetUserId,
+          previousOwnerId: access.actorId,
+          projectId: body.projectId,
+          apiKey: rawKey,
+          scopes: ['memories:read', 'memories:write', 'admin:team'],
+          warning: 'The new owner API key is shown once. Store it securely and deliver it to the new owner.',
+        });
+      },
+    ));
+
     // Create a project and issue the creator a project-bound key. New
     // enterprise keys never receive team-wide project access implicitly.
     app.post('/v1/teams/:teamId/projects', keyIssuerAuth, this.handleCreate(
