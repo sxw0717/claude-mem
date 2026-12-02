@@ -133,6 +133,7 @@ Proceed to P1.3 only after the P1.2 authorization tests are green: durable sync 
 - Added a durable `shared_memory_changes` feed populated by an observation-table trigger in the same transaction as saved-memory insert/update/delete.
 - Added per-team transaction advisory locking around feed writes so sequence cursors cannot advance past a lower cursor that commits later.
 - Added `GET /v1/changes` with project-derived filtering and resumable cursor pagination.
+- Added `GET /v1/changes/stream` as a scoped SSE wake-up only; notifications contain cursor hints, are emitted post-commit, and long-lived streams revalidate keys/membership.
 - Added `POST /v1/projects/:projectId/memories/sync` for batches of already-saved local memories, using stable IDs, idempotent retries, explicit no-overwrite conflicts, and best-effort embeddings.
 - Added PostgreSQL integration tests for insert/update/delete, rollback consistency, scope moves, idempotent import, conflicts, and same-team cursor commit ordering.
 
@@ -140,5 +141,5 @@ Proceed to P1.3 only after the P1.2 authorization tests are green: durable sync 
 
 - The repository already has a mature local SQLite outbox/retry engine (`CloudSync`) and cursor-atomic pull/apply engine (`SyncClient` + `SyncApply`) for the separate CMEM Pro SyncHub protocol. The enterprise PostgreSQL API is not yet wired to those components; adapt/reuse them rather than create a second flusher.
 - Conflict review/resolution UI and version-aware overwrite are not implemented; conflicts are reported and never silently applied.
-- Feed retention/compaction, snapshot bootstrap for new clients, SSE wake-ups, and end-to-end offline recovery remain.
+- Feed retention/compaction, snapshot bootstrap for new clients, enterprise SSE client reconnect/pull integration, and end-to-end offline recovery remain.
 - The new PostgreSQL integration tests have not been executed in this session; CI status remains unverified.
