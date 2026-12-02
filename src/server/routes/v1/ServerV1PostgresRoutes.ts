@@ -327,6 +327,187 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     const readAuth: RequestHandler[] = [baseRead, ...serverUsageGuards(this.options.pool)];
     const keyIssuerAuth: RequestHandler[] = [baseKeyIssuer, ...serverUsageGuards(this.options.pool, { write: true })];
 
+    const assertTeamAdministrator = (req: Request, res: Response): { teamId: string; actorId: string; role: 'owner' | 'admin' } | null => {
+      const teamId = this.routeParam(req.params.teamId);
+      const auth = req.authContext;
+      if (!teamId || auth?.teamId !== teamId) {
+        res.status(404).json({ error: 'NotFound', message: 'Team not found' });
+        return null;
+      }
+      if (auth.teamRole !== 'owner' && auth.teamRole !== 'admin') {
+        res.status(403).json({ error: 'Forbidden', message: 'Owner or admin membership is required' });
+        return null;
+      }
+      if (!auth.actorId) {
+        res.status(403).json({ error: 'Forbidden', message: 'A verified enterprise user identity is required' });
+        return null;
+      }
+      return { teamId, actorId: auth.actorId, role: auth.teamRole };
+    };
+
+    // Team membership administration is enabled only when strict enterprise
+    // RBAC is active; the auth middleware verifies actor membership first.
+    app.get('/v1/teams/:teamId/members', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = assertTeamAdministrator(req, res);
+      if (!access) return;
+      const result = await this.options.pool.query(
+        `SELECT eu.id, eu.email, eu.display_name, eu.status, tm.role, tm.created_at
+         FROM team_members tm
+         INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+         WHERE tm.team_id = $1
+         ORDER BY tm.created_at ASC, eu.email ASC`,
+        [access.teamId],
+      );
+      res.status(200).json({ members: result.rows });
+    }));
+
+    app.post('/v1/teams/:teamId/members', keyIssuerAuth, this.handleCreate(
+      z.object({
+        email: z.string().email().max(320),
+        displayName: z.string().min(1).max(120),
+        role: z.enum(['admin', 'member', 'viewer']).default('member'),
+      }),
+      async (req, res, body) => {
+        const access = assertTeamAdministrator(req, res);
+        if (!access) return;
+        if (body.role === 'admin' && access.role !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only the team owner can grant admin role' });
+          return;
+        }
+        const email = body.email.trim().toLowerCase();
+        const userId = randomUUID();
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const existing = await client.query<{ id: string; status: string }>(
+              'SELECT id, status FROM enterprise_users WHERE lower(email) = $1 FOR UPDATE',
+              [email],
+            );
+            let memberId = existing.rows[0]?.id ?? userId;
+            if (existing.rows[0]?.status === 'suspended') {
+              throw new AppError('This enterprise user is suspended', 409, 'USER_SUSPENDED');
+            }
+            if (!existing.rows[0]) {
+              await client.query(
+                'INSERT INTO enterprise_users (id, email, display_name) VALUES ($1, $2, $3)',
+                [memberId, email, body.displayName.trim()],
+              );
+            }
+            const membership = await client.query(
+              `INSERT INTO team_members (team_id, user_id, role)
+               VALUES ($1, $2, $3)
+               ON CONFLICT (team_id, user_id) DO NOTHING
+               RETURNING user_id`,
+              [access.teamId, memberId, body.role],
+            );
+            if (membership.rows.length === 0) {
+              throw new AppError('User is already a member of this team', 409, 'MEMBER_ALREADY_EXISTS');
+            }
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+              [randomUUID(), keyHash, keyPrefix, access.teamId, memberId, JSON.stringify(scopes)],
+            );
+            await client.query(
+              `INSERT INTO audit_log (id, team_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+               VALUES ($1, $2, $3, $4, 'team.member.add', 'team_member', $5, $6::jsonb)`,
+              [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, memberId, JSON.stringify({ email, role: body.role })],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+        res.status(201).json({
+          member: { id: userId, email, displayName: body.displayName.trim(), role: body.role },
+          apiKey: rawKey,
+          scopes,
+          warning: 'The API key is shown once. Deliver it securely to the invited user.',
+        });
+      },
+    ));
+
+    app.patch('/v1/teams/:teamId/members/:userId', keyIssuerAuth, this.handleCreate(
+      z.object({ role: z.enum(['admin', 'member', 'viewer']) }),
+      async (req, res, body) => {
+        const access = assertTeamAdministrator(req, res);
+        if (!access) return;
+        if (body.role === 'admin' && access.role !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only the team owner can grant admin role' });
+          return;
+        }
+        const userId = this.routeParam(req.params.userId);
+        if (!userId || userId === access.actorId) {
+          res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required' });
+          return;
+        }
+        const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
+        const result = await withPostgresTransaction(this.options.pool, async (client) => {
+          const changed = await client.query(
+            `UPDATE team_members SET role = $3, updated_at = now()
+             WHERE team_id = $1 AND user_id = $2 AND role <> 'owner'
+             RETURNING user_id`,
+            [access.teamId, userId, body.role],
+          );
+          if (changed.rows.length === 0) return false;
+          await client.query(
+            `UPDATE api_keys SET scopes = $3::jsonb, updated_at = now()
+             WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL`,
+            [access.teamId, userId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, 'team.member.role.update', 'team_member', $5, $6::jsonb)`,
+            [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, userId, JSON.stringify({ role: body.role })],
+          );
+          return true;
+        });
+        if (!result) {
+          res.status(404).json({ error: 'NotFound', message: 'Member not found or is team owner' });
+          return;
+        }
+        res.status(200).json({ userId, role: body.role, scopes });
+      },
+    ));
+
+    app.delete('/v1/teams/:teamId/members/:userId', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = assertTeamAdministrator(req, res);
+      if (!access) return;
+      const userId = this.routeParam(req.params.userId);
+      if (!userId || userId === access.actorId) {
+        res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required' });
+        return;
+      }
+      const removed = await withPostgresTransaction(this.options.pool, async (client) => {
+        const result = await client.query(
+          "DELETE FROM team_members WHERE team_id = $1 AND user_id = $2 AND role <> 'owner' RETURNING user_id",
+          [access.teamId, userId],
+        );
+        if (result.rows.length === 0) return false;
+        await client.query(
+          'UPDATE api_keys SET revoked_at = now(), updated_at = now() WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL',
+          [access.teamId, userId],
+        );
+        await client.query(
+          `INSERT INTO audit_log (id, team_id, actor_id, api_key_id, action, resource_type, resource_id)
+           VALUES ($1, $2, $3, $4, 'team.member.remove', 'team_member', $5)`,
+          [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, userId],
+        );
+        return true;
+      });
+      if (!removed) {
+        res.status(404).json({ error: 'NotFound', message: 'Member not found or is team owner' });
+        return;
+      }
+      res.status(204).send();
+    }));
+
     // GET /v1/usage — per-kind usage totals for the caller's team this month.
     app.get('/v1/usage', readAuth, this.asyncHandler(async (req, res) => {
       const teamId = this.requireTeamId(req, res);
