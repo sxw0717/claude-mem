@@ -95,6 +95,7 @@ async function authenticatePostgresRequest(
       projectId: null,
       scopes: ['local-dev'],
       apiKeyId: null,
+      actorId: null,
       mode: 'local-dev',
     };
     req.authContext = ctx;
@@ -134,6 +135,7 @@ async function authenticatePostgresRequest(
     projectId: verified.projectId,
     scopes: verified.scopes,
     apiKeyId: verified.apiKeyId,
+    actorId: verified.actorId,
     mode: 'api-key',
   };
   req.authContext = ctx;
@@ -142,6 +144,7 @@ async function authenticatePostgresRequest(
 
 interface VerifiedPostgresApiKey {
   apiKeyId: string;
+  actorId: string;
   teamId: string | null;
   projectId: string | null;
   scopes: string[];
@@ -211,6 +214,7 @@ export async function verifyPostgresApiKey(
   }
   return {
     apiKeyId: matched.id,
+    actorId: matched.actorId,
     teamId: matched.teamId,
     projectId: matched.projectId,
     scopes,
