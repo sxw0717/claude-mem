@@ -88,15 +88,15 @@ export class PostgresTeamsRepository {
       `
         INSERT INTO team_members (team_id, user_id, role, metadata)
         VALUES ($1, $2, $3, $4::jsonb)
-        ON CONFLICT (team_id, user_id) DO UPDATE SET
-          role = excluded.role,
-          metadata = excluded.metadata,
-          updated_at = now()
+        ON CONFLICT (team_id, user_id) DO NOTHING
         RETURNING *
       `,
       [input.teamId, input.userId, input.role, JSON.stringify(input.metadata ?? {})]
     );
-    return mapTeamMemberRow(row!);
+    if (!row) {
+      throw new Error('Team member already exists; use updateMemberRole for role changes');
+    }
+    return mapTeamMemberRow(row);
   }
 
   async getMember(teamId: string, userId: string): Promise<PostgresTeamMember | null> {
