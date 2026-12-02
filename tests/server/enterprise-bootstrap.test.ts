@@ -150,14 +150,17 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     expect(addMember.status).toBe(201);
     const member = await addMember.json() as { member: { id: string }; apiKey: string };
 
-    const suspend = (status: 'active' | 'suspended') => fetch(
-      `http://127.0.0.1:${port}/v1/enterprise/users/${member.member.id}/status`,
+    const suspend = (status: 'active' | 'suspended', key = owner.apiKey, targetUserId = member.member.id) => fetch(
+      `http://127.0.0.1:${port}/v1/enterprise/users/${targetUserId}/status`,
       {
         method: 'PATCH',
-        headers: { Authorization: `Bearer ${owner.apiKey}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
       },
     );
+
+    expect((await suspend('suspended', member.apiKey)).status).toBe(403);
+    expect((await suspend('suspended', owner.apiKey, owner.admin.id)).status).toBe(400);
 
     const suspended = await suspend('suspended');
     expect(suspended.status).toBe(200);
