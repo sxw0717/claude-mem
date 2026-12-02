@@ -6,6 +6,7 @@ on:
     paths:
       - "src/server/middleware/**"
       - "src/server/routes/v1/ServerV1PostgresRoutes.ts"
+      - "src/server/realtime/**"
       - "src/storage/postgres/**"
       - "tests/server/postgres-api-key-salted.test.ts"
       - "tests/server/enterprise-*.test.ts"
