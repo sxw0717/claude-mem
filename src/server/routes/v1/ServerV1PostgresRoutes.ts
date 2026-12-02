@@ -601,7 +601,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           res.status(400).json({ error: 'ValidationError', message: 'A different enterprise userId is required' });
           return;
         }
-        let previousStatus: 'active' | 'suspended' = 'active';
+        let previousStatus: string = 'active';
         try {
           await withPostgresTransaction(this.options.pool, async (client) => {
             const state = await client.query<{ admin_user_id: string | null }>(
@@ -708,7 +708,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         }
         const email = body.email.toLowerCase();
         const userId = randomUUID();
-        let createdUserId = userId;
+        let createdUserId: string = userId;
         const rawKey = `cm_${randomBytes(32).toString('hex')}`;
         const keyHash = await hashApiKeyAsync(rawKey);
         const keyPrefix = apiKeyPrefix(rawKey);

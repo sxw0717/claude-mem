@@ -101,6 +101,7 @@ export class PostgresTeamsRepository {
 
   async getMember(teamId: string, userId: string): Promise<PostgresTeamMember | null> {
     const row = await queryOne<TeamMemberRow>(
+      this.client,
       'SELECT * FROM team_members WHERE team_id = $1 AND user_id = $2',
       [teamId, userId],
     );
@@ -129,6 +130,7 @@ export class PostgresTeamsRepository {
       throw new Error('Ownership changes require the dedicated ownership-transfer flow');
     }
     const row = await queryOne<TeamMemberRow>(
+      this.client,
       `
         UPDATE team_members
         SET role = $3, updated_at = now()

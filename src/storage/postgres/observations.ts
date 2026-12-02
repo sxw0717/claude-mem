@@ -246,6 +246,7 @@ export class PostgresObservationRepository {
     await assertProjectOwnership(this.client, input.projectId, input.teamId);
     const metadata = input.metadata ?? {};
     const row = await queryOne<ObservationRow>(
+      this.client,
       `
         INSERT INTO observations (
           id, project_id, team_id, kind, content, metadata, created_at
