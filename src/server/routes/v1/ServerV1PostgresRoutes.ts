@@ -334,7 +334,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     const assertTeamAdministrator = (req: Request, res: Response): { teamId: string; actorId: string; role: 'owner' | 'admin' } | null => {
       const teamId = this.routeParam(req.params.teamId);
       const auth = req.authContext;
-      if (!teamId || auth?.teamId !== teamId) {
+      if (!teamId || !auth || auth.teamId !== teamId) {
         res.status(404).json({ error: 'NotFound', message: 'Team not found' });
         return null;
       }
@@ -574,7 +574,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           await client.query(
             `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id)
              VALUES ($1, $2, $3, $4, $5, 'project.create', 'project', $6)`,
-            [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, projectId],
+            [randomUUID(), access.teamId, projectId, access.actorId, req.authContext?.apiKeyId ?? null, projectId],
           );
         });
         res.status(201).json({
