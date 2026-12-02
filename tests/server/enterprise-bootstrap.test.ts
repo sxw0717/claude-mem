@@ -78,6 +78,9 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     expect((await provision('')).status).toBe(403);
     expect((await provision('incorrect-token')).status).toBe(403);
     expect((await pool.query('SELECT count(*)::int AS count FROM enterprise_users')).rows[0].count).toBe(0);
+    await pool.query('DELETE FROM enterprise_bootstrap_state WHERE singleton = TRUE');
+    expect((await provision('test-only-enterprise-bootstrap-token-32chars')).status).toBe(503);
+    expect((await pool.query('SELECT count(*)::int AS count FROM teams')).rows[0].count).toBe(0);
   });
 
   it('atomically provisions the first owner, team, project, memberships and one-time key', async () => {
