@@ -213,10 +213,10 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     // inside the transaction so simultaneous requests cannot create two owners.
     app.post('/v1/bootstrap', this.handleCreate(
       z.object({
-        adminEmail: z.string().email().max(320),
-        adminName: z.string().min(1).max(120),
-        teamName: z.string().min(1).max(120),
-        projectName: z.string().min(1).max(120),
+        adminEmail: z.string().trim().email().max(320),
+        adminName: z.string().trim().min(1).max(120),
+        teamName: z.string().trim().min(1).max(120),
+        projectName: z.string().trim().min(1).max(120),
       }),
       async (req, res, body) => {
         const expectedToken = process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN ?? '';
@@ -238,7 +238,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         const rawKey = `cm_${randomBytes(32).toString('hex')}`;
         const keyHash = await hashApiKeyAsync(rawKey);
         const keyPrefix = apiKeyPrefix(rawKey);
-        const email = body.adminEmail.trim().toLowerCase();
+        const email = body.adminEmail.toLowerCase();
         try {
           await withPostgresTransaction(this.options.pool, async (client) => {
             const state = await client.query<{ completed_at: Date | null }>(
@@ -253,11 +253,11 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             }
             await client.query(
               'INSERT INTO enterprise_users (id, email, display_name) VALUES ($1, $2, $3)',
-              [userId, email, body.adminName.trim()],
+              [userId, email, body.adminName],
             );
             await client.query(
               'INSERT INTO teams (id, name) VALUES ($1, $2)',
-              [teamId, body.teamName.trim()],
+              [teamId, body.teamName],
             );
             await client.query(
               "INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, 'owner')",
@@ -265,7 +265,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             );
             await client.query(
               'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
-              [projectId, teamId, body.projectName.trim()],
+              [projectId, teamId, body.projectName],
             );
             await client.query(
               "INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
@@ -367,8 +367,8 @@ export class ServerV1PostgresRoutes implements RouteHandler {
 
     app.post('/v1/teams/:teamId/members', keyIssuerAuth, this.handleCreate(
       z.object({
-        email: z.string().email().max(320),
-        displayName: z.string().min(1).max(120),
+        email: z.string().trim().email().max(320),
+        displayName: z.string().trim().min(1).max(120),
         projectId: z.string().min(1).max(128),
         role: z.enum(['admin', 'member', 'viewer']).default('member'),
       }),
@@ -379,7 +379,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           res.status(403).json({ error: 'Forbidden', message: 'Only the team owner can grant admin role' });
           return;
         }
-        const email = body.email.trim().toLowerCase();
+        const email = body.email.toLowerCase();
         const userId = randomUUID();
         let createdUserId = userId;
         const rawKey = `cm_${randomBytes(32).toString('hex')}`;
@@ -407,7 +407,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             if (!existing.rows[0]) {
               await client.query(
                 'INSERT INTO enterprise_users (id, email, display_name) VALUES ($1, $2, $3)',
-                [memberId, email, body.displayName.trim()],
+                [memberId, email, body.displayName],
               );
             }
             const membership = await client.query(
@@ -444,7 +444,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             await client.query(
               `INSERT INTO audit_log (id, team_id, actor_id, api_key_id, action, resource_type, resource_id, details)
                VALUES ($1, $2, $3, $4, 'team.member.add', 'team_member', $5, $6::jsonb)`,
-              [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, memberId, JSON.stringify({ email, role: body.role })],
+              [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, memberId, JSON.stringify({ role: body.role })],
             );
           });
         } catch (error) {
@@ -547,7 +547,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     // Create a project and issue the creator a project-bound key. New
     // enterprise keys never receive team-wide project access implicitly.
     app.post('/v1/teams/:teamId/projects', keyIssuerAuth, this.handleCreate(
-      z.object({ name: z.string().min(1).max(120) }),
+      z.object({ name: z.string().trim().min(1).max(120) }),
       async (req, res, body) => {
         const access = assertTeamAdministrator(req, res);
         if (!access) return;
@@ -560,7 +560,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         await withPostgresTransaction(this.options.pool, async (client) => {
           await client.query(
             'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
-            [projectId, access.teamId, body.name.trim()],
+            [projectId, access.teamId, body.name],
           );
           await client.query(
             'INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, $4)',
