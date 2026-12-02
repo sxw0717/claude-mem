@@ -190,7 +190,7 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     expect(memberRequest.status).toBe(403);
 
     const rotated = await fetch(
-      `http://127.0.0.1:${port}/v1/projects/${owner.project.id}/members/${member.member.id}/rotate-key`,
+      `http://127.0.0.1:${port}/v1/projects/${owner.project.id}/members/${member.member.id}/keys/rotate`,
       { method: 'POST', headers: { Authorization: `Bearer ${owner.apiKey}` } },
     );
     expect(rotated.status).toBe(200);
