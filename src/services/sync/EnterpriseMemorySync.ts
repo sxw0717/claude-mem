@@ -327,7 +327,6 @@ export class EnterpriseMemorySync {
     void this.listenForChanges();
     logger.info('DB', 'Enterprise memory sync started', {
       projectId: this.config.projectId,
-      localProject: this.config.localProject,
     });
   }
 
@@ -351,7 +350,6 @@ export class EnterpriseMemorySync {
       configured: true,
       running: this.running,
       projectId: this.config.projectId,
-      localProject: this.config.localProject,
       cursor: state?.cursor ?? '0',
       pending: counts.pending ?? 0,
       blocked: counts.blocked ?? 0,
