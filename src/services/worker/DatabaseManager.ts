@@ -136,14 +136,22 @@ export class DatabaseManager {
 
     const enterpriseSyncConfig = enterpriseMemorySyncConfigFromEnv();
     if (enterpriseSyncConfig) {
-      this.enterpriseMemorySync = new EnterpriseMemorySync(
-        this.db,
-        this.sessionStore,
-        this.sessionStore.getLocalSyncDeviceId(),
-        enterpriseSyncConfig,
-        this.chromaSync,
-      );
-      this.enterpriseMemorySync.start();
+      try {
+        this.enterpriseMemorySync = new EnterpriseMemorySync(
+          this.db,
+          this.sessionStore,
+          this.sessionStore.getLocalSyncDeviceId(),
+          enterpriseSyncConfig,
+          this.chromaSync,
+        );
+        this.enterpriseMemorySync.start();
+      } catch (error) {
+        this.enterpriseMemorySync = null;
+        disableEnterpriseMemorySync(this.db);
+        logger.error('DB', 'Enterprise sync disabled because its local state does not match the configured scope', {
+          error: error instanceof Error ? error.message : 'enterprise_sync_initialization_failed',
+        });
+      }
     } else {
       disableEnterpriseMemorySync(this.db);
       if (
