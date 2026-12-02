@@ -455,12 +455,17 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       const limit = parsed.data.limit ?? 100;
       const projectId = req.authContext?.projectId ?? null;
       const params: Array<string | number> = [teamId, after];
-      let projectFilter = '';
+      let sql = [
+        'SELECT change_id::text AS cursor, observation_id, team_id, project_id, operation, record, created_at',
+        'FROM shared_memory_changes',
+        'WHERE team_id = $1 AND change_id > $2::bigint',
+      ].join(' ');
       if (projectId) {
         params.push(projectId);
-        projectFilter = ` AND project_id = ${params.length}`;
+        sql += ' AND project_id = $' + params.length;
       }
       params.push(limit + 1);
+      sql += ' ORDER BY change_id ASC LIMIT $' + params.length;
       const result = await this.options.pool.query<{
         cursor: string;
         observation_id: string;
@@ -469,15 +474,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         operation: 'upsert' | 'delete';
         record: Record<string, unknown>;
         created_at: Date;
-      }>(
-        `SELECT change_id::text AS cursor, observation_id, team_id, project_id,
-                operation, record, created_at
-         FROM shared_memory_changes
-         WHERE team_id = $1 AND change_id > $2::bigint${projectFilter}
-         ORDER BY change_id ASC
-         LIMIT ${params.length}`,
-        params,
-      );
+      }>(sql, params);
       const hasMore = result.rows.length > limit;
       const changes = result.rows.slice(0, limit).map(row => ({
         cursor: row.cursor,
