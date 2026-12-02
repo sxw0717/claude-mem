@@ -1038,7 +1038,8 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             const teamMember = await client.query(
               `SELECT 1 FROM team_members tm
                INNER JOIN enterprise_users eu ON eu.id = tm.user_id
-               WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'`,
+               WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'
+               FOR UPDATE OF tm, eu`,
               [access.teamId, body.userId],
             );
             if (teamMember.rows.length === 0) {
@@ -1181,7 +1182,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
              INNER JOIN project_members pm
                ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id AND pm.project_id = $3
              WHERE tm.team_id = $1 AND tm.user_id = $2
-             FOR UPDATE OF tm, pm`,
+             FOR UPDATE OF tm, pm, eu`,
             [access.teamId, userId, access.projectId],
           );
           if (membership.rows.length === 0) {
