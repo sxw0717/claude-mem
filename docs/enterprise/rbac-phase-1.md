@@ -12,7 +12,7 @@ Status: initial API-key-backed enterprise identity and team/project authorizatio
 - Team member APIs: list, add, change role, remove. Adding a member requires a project ID and issues a project-bound API key shown once. A user already in the team can be added to another project.
 - Project provisioning API: `POST /v1/teams/:teamId/projects`, which creates a project, records the creator's project membership, and returns a project-bound key.
 - Atomic ownership transfer: `POST /v1/teams/:teamId/transfer-ownership` promotes an existing active team member, demotes the previous owner to admin, reconciles both users' project memberships, issues a new owner key for a selected project, and writes an audit event in one transaction.
-- Project member APIs: `GET /v1/projects/:projectId/members`, `POST /v1/projects/:projectId/members`, `PATCH /v1/projects/:projectId/members/:userId`, and `DELETE /v1/projects/:projectId/members/:userId` support adding existing team users to a project, changing project roles, and revoking that project's keys.
+- Project member APIs: `GET /v1/projects/:projectId/members`, `POST /v1/projects/:projectId/members`, `PATCH /v1/projects/:projectId/members/:userId`, and `DELETE /v1/projects/:projectId/members/:userId`, and `POST /v1/projects/:projectId/members/:userId/keys/rotate` support adding existing team users to a project, changing project roles, revoking access, and issuing a replacement project key.
 - Member removal revokes that user's active keys for the team in the same transaction. Team role changes update team membership and key scopes without silently promoting project roles; effective write access requires non-viewer roles at both levels.
 - Generic shared-actor read-only key delegation (`POST /v1/keys`) is disabled in strict enterprise RBAC mode to avoid issuing unnamed credentials attributed to the issuer.
 - Membership, project creation, ownership transfer, bootstrap, and enterprise user status changes are audited.
@@ -56,7 +56,7 @@ The effective write decision requires both team and project roles to be non-view
 ## Identity limitations and next security work
 
 - The current identity factor is possession of an individually issued API key. `adminEmail` and member email are administrator-provisioned labels; this API does not verify email ownership.
-- SSO/OIDC, MFA, SCIM provisioning, invitation acceptance, password/session login for the PostgreSQL runtime, recovery, and key rotation UX are not implemented.
+- SSO/OIDC, MFA, SCIM provisioning, invitation acceptance, password/session login for the PostgreSQL runtime, and recovery are not implemented. An administrator can rotate a member's key per project; self-service and enterprise-wide key rotation UX remain.
 - Project creation currently issues a project-bound key to the creator. To grant another existing team member access to that project, call the team member add endpoint again with that project's ID; a separate key is returned.
 - Team-level role changes do not overwrite project-level roles. Effective permissions are the intersection of team and project roles.
 - Existing databases with teams should not use first-admin bootstrap; it intentionally refuses a non-empty team database. A secure migration/claim procedure for existing deployments remains necessary.
@@ -69,7 +69,7 @@ Do not enable strict enterprise RBAC until the first owner has been bootstrapped
 ## Remaining Phase 1 work
 
 1. SSO/OIDC identity binding and invitation/acceptance lifecycle.
-2. SSO/OIDC, MFA, SCIM, invitation acceptance, browser-based recovery, and a self-service key rotation UX.
+2. SSO/OIDC, MFA, SCIM, invitation acceptance, and browser-based recovery.
 3. Per-project role administration and project transfer/deletion workflows.
 4. Expand PostgreSQL integration tests to cover full member lifecycle, all cross-team/project route families, and migration from populated deployments; bootstrap concurrency, strict auth membership checks, and suspension/revocation now have focused tests.
 5. Saved-memory synchronization outbox/cursor protocol, realtime notifications, and reconnect recovery.
