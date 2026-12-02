@@ -332,6 +332,67 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     const readAuth: RequestHandler[] = [baseRead, ...serverUsageGuards(this.options.pool)];
     const keyIssuerAuth: RequestHandler[] = [baseKeyIssuer, ...serverUsageGuards(this.options.pool, { write: true })];
 
+    // SSE is only an advisory wake-up. Clients must call GET /v1/changes
+    // from their last durably applied cursor after every notification/reconnect.
+    app.get('/v1/changes/stream', readAuth, this.asyncHandler(async (req, res) => {
+      const teamId = this.requireTeamId(req, res);
+      if (!teamId) return;
+      const projectId = req.authContext?.projectId ?? null;
+      const client = await this.options.pool.connect();
+      let closed = false;
+      let heartbeat: ReturnType<typeof setInterval> | null = null;
+      let maxLifetime: ReturnType<typeof setTimeout> | null = null;
+      let onNotification: (message: { channel?: string; payload?: string }) => void = () => {};
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (heartbeat) clearInterval(heartbeat);
+        if (maxLifetime) clearTimeout(maxLifetime);
+        client.removeListener('notification', onNotification);
+        void client.query('UNLISTEN shared_memory_changes')
+          .catch(() => {})
+          .finally(() => client.release());
+      };
+      onNotification = (message) => {
+        if (closed || message.channel !== 'shared_memory_changes' || !message.payload) return;
+        try {
+          const payload = JSON.parse(message.payload) as {
+            teamId?: unknown;
+            projectId?: unknown;
+            cursor?: unknown;
+          };
+          if (payload.teamId !== teamId) return;
+          if (projectId && payload.projectId !== projectId) return;
+          if (typeof payload.cursor !== 'string') return;
+          res.write('event: advance\\ndata: ' + JSON.stringify({ cursor: payload.cursor }) + '\\n\\n');
+        } catch {
+          // A malformed wake-up is ignored. Durable cursor pull remains authoritative.
+        }
+      };
+      try {
+        client.on('notification', onNotification);
+        await client.query('LISTEN shared_memory_changes');
+      } catch (error) {
+        client.removeListener('notification', onNotification);
+        client.release();
+        throw error;
+      }
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.write(': connected\\n\\n');
+      res.on('close', cleanup);
+      heartbeat = setInterval(() => {
+        if (!closed) res.write(': keepalive\\n\\n');
+      }, 15_000);
+      maxLifetime = setTimeout(() => {
+        if (closed) return;
+        res.write('event: reconnect\\ndata: {}\\n\\n');
+        res.end();
+      }, 5 * 60_000);
+    }));
     // Cursor pull is the source of truth for saved-memory sync. Realtime
     // notifications may wake clients later, but reconnect always resumes here.
     app.get('/v1/changes', readAuth, this.asyncHandler(async (req, res) => {
