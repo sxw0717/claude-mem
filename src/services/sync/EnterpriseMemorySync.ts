@@ -101,8 +101,20 @@ function jsonArray(value: unknown): string[] {
   return [];
 }
 
+function redactLocalProjectPath(value: string | null, projectRoot: string): string | null {
+  if (value == null) return null;
+  const variants = [projectRoot, projectRoot.replace(/\\/g, '/'), projectRoot.replace(/\//g, '\\\\')];
+  let redacted = value;
+  for (const variant of variants) {
+    if (variant.length > 1) redacted = redacted.split(variant).join('');
+  }
+  return redacted;
+}
+
 function projectRelativePaths(value: unknown, projectRoot: string): string[] {
   return jsonArray(value).map(filePath => {
+    const windowsAbsolute = /^[A-Za-z]:[\\/]/.test(filePath) || filePath.startsWith('\\\\');
+    if (windowsAbsolute && !path.isAbsolute(filePath)) return null;
     if (!path.isAbsolute(filePath)) return filePath;
     const relative = path.relative(projectRoot, filePath);
     if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null;
@@ -131,13 +143,13 @@ function createdAtEpoch(value: unknown, fallback: unknown): number {
   return Number.isFinite(candidate) && candidate > 0 ? candidate : Date.now();
 }
 
-function remoteContent(row: Pick<OutboxRow, 'title' | 'subtitle' | 'text' | 'narrative' | 'facts' | 'type'>): string {
-  const facts = jsonArray(row.facts);
+function remoteContent(row: Pick<OutboxRow, 'title' | 'subtitle' | 'text' | 'narrative' | 'facts' | 'type'>, projectRoot: string): string {
+  const facts = jsonArray(row.facts).map(fact => redactLocalProjectPath(fact, projectRoot) ?? '');
   const value = [
-    row.title,
-    row.subtitle,
-    row.narrative,
-    row.text,
+    redactLocalProjectPath(row.title, projectRoot),
+    redactLocalProjectPath(row.subtitle, projectRoot),
+    redactLocalProjectPath(row.narrative, projectRoot),
+    redactLocalProjectPath(row.text, projectRoot),
     ...facts,
   ].filter((part): part is string => typeof part === 'string' && part.trim().length > 0).join('\n');
   return (value || row.type || 'Saved memory').slice(0, 200_000);
@@ -407,11 +419,11 @@ export class EnterpriseMemorySync {
       const remoteId = deriveEnterpriseMemoryId(this.deviceId, row.local_id);
       const localMemory = {
         type: row.type ?? 'memory',
-        title: row.title,
-        subtitle: row.subtitle,
-        text: row.text,
-        narrative: row.narrative,
-        facts: jsonArray(row.facts),
+        title: redactLocalProjectPath(row.title, this.config.localProject),
+        subtitle: redactLocalProjectPath(row.subtitle, this.config.localProject),
+        text: redactLocalProjectPath(row.text, this.config.localProject),
+        narrative: redactLocalProjectPath(row.narrative, this.config.localProject),
+        facts: jsonArray(row.facts).map(fact => redactLocalProjectPath(fact, this.config.localProject) ?? ''),
         concepts: jsonArray(row.concepts),
         files_read: projectRelativePaths(row.files_read, this.config.localProject),
         files_modified: projectRelativePaths(row.files_modified, this.config.localProject),
@@ -424,7 +436,7 @@ export class EnterpriseMemorySync {
       const record: RemoteObservation = {
         id: remoteId,
         kind: row.type ?? 'memory',
-        content: remoteContent(row),
+        content: remoteContent(row, this.config.localProject),
         metadata: {
           enterpriseSync: {
             schemaVersion: 1,
