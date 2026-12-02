@@ -1079,6 +1079,72 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       },
     ));
 
+    app.post('/v1/projects/:projectId/members/:userId/rotate-key', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = await resolveProjectAdministrator(req, res);
+      if (!access) return;
+      const userId = this.routeParam(req.params.userId);
+      if (!userId) {
+        res.status(400).json({ error: 'ValidationError', message: 'A member userId is required' });
+        return;
+      }
+      const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+      const keyHash = await hashApiKeyAsync(rawKey);
+      const keyPrefix = apiKeyPrefix(rawKey);
+      let scopes: string[] = [];
+      try {
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          const membership = await client.query<{ team_role: string; project_role: string; status: string }>(
+            `SELECT tm.role AS team_role, pm.role AS project_role, eu.status
+             FROM team_members tm
+             INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+             INNER JOIN project_members pm
+               ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id AND pm.project_id = $3
+             WHERE tm.team_id = $1 AND tm.user_id = $2
+             FOR UPDATE OF tm, pm, eu`,
+            [access.teamId, userId, access.projectId],
+          );
+          const row = membership.rows[0];
+          if (!row) {
+            throw new AppError('User is not a member of this project', 404, 'PROJECT_MEMBER_NOT_FOUND');
+          }
+          if (row.status !== 'active') {
+            throw new AppError('Suspended users cannot receive new credentials', 409, 'USER_SUSPENDED');
+          }
+          scopes = row.team_role === 'viewer' || row.project_role === 'viewer'
+            ? ['memories:read']
+            : ['memories:read', 'memories:write'];
+          await client.query(
+            `UPDATE api_keys SET revoked_at = now(), updated_at = now()
+             WHERE team_id = $1 AND project_id = $2 AND actor_id = $3 AND revoked_at IS NULL`,
+            [access.teamId, access.projectId, userId],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [randomUUID(), keyHash, keyPrefix, access.teamId, access.projectId, userId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id)
+             VALUES ($1, $2, $3, $4, $5, 'project.member.key.rotate', 'project_member', $6)`,
+            [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null, userId],
+          );
+        });
+      } catch (error) {
+        if (error instanceof AppError) {
+          res.status(error.statusCode).json({ error: error.code, message: error.message });
+          return;
+        }
+        throw error;
+      }
+      res.status(200).json({
+        userId,
+        projectId: access.projectId,
+        apiKey: rawKey,
+        scopes,
+        warning: 'The replacement API key is shown once. All previous keys for this user and project have been revoked.',
+      });
+    }));
+
     app.patch('/v1/projects/:projectId/members/:userId', keyIssuerAuth, this.handleCreate(
       z.object({ role: z.enum(['admin', 'member', 'viewer']) }),
       async (req, res, body) => {
