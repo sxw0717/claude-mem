@@ -59,6 +59,19 @@ Required scope: `memories:read`.
 
 ### Realtime wake-up stream
 
+`GET /v1/changes/stream?after=<last-applied-cursor>`
+
+Required scope: `memories:read`.
+
+- Returns Server-Sent Events. `ready` confirms the stream is established; `advance` carries only a cursor wake-up; `auth_revoked` tells the client to stop; `reconnect` asks the client to reconnect.
+- On `ready`, every `advance`, every reconnect, and periodically while connected, pull `GET /v1/changes` from the client's last durably applied cursor. The SSE payload is not the memory data source.
+- The stream is scoped to the verified key's team and optional project. It revalidates key and membership status every 30 seconds.
+- Connections are rotated after five minutes. Reconnect and resume from the local cursor; do not rely on the SSE `after` parameter for replay.
+- The server multiplexes subscribers over one Postgres `LISTEN` connection per HTTP server process. If the listener is temporarily unavailable, the durable cursor feed remains correct; clients must continue periodic cursor pulls.
+
+
+### Realtime wake-up stream
+
 `GET /v1/changes/stream` opens a project/team-scoped Server-Sent Events stream.
 
 - The PostgreSQL trigger emits `NOTIFY` only after the transaction commits.
