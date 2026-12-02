@@ -76,9 +76,9 @@ Required scope: `memories:read`.
 
 - The PostgreSQL trigger emits `NOTIFY` only after the transaction commits.
 - The event payload contains only a cursor hint and scope identifiers, never memory content.
-- Clients listen for `advance`, then pull `GET /v1/changes` from their own last durably applied cursor.
+- The initial `ready` event confirms the listener is attached; clients must immediately pull `GET /v1/changes` from the cursor they supplied. On every `advance`, pull again from the client's own last durably applied cursor.
 - A malformed/lost notification cannot lose data; cursor pull remains authoritative.
-- The stream sends keepalives, revalidates API-key/read scope and strict-mode membership every 30 seconds, and closes after five minutes so clients reconnect and re-authenticate.
+- One shared PostgreSQL LISTEN connection is multiplexed to active SSE clients per server process. The stream sends keepalives, revalidates API-key/read scope and strict-mode membership every 30 seconds, and closes after five minutes so clients reconnect and re-authenticate.
 
 ## Database implementation
 
