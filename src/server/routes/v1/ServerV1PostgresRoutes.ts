@@ -273,7 +273,9 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           keyPrefix,
           teamId,
           projectId: req.authContext?.projectId ?? null,
-          actorId: req.authContext?.apiKeyId ?? 'api',
+          // Preserve the authenticated actor across delegated read-only keys.
+          // Older API keys without actor attribution fall back to their key id.
+          actorId: req.authContext?.actorId ?? req.authContext?.apiKeyId ?? 'api',
           scopes: ['memories:read'],
           expiresAt,
         });
@@ -1430,26 +1432,12 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     }));
   }
 
-  // Phase 11 — resolve actor identity for audit. We look up the api_keys row
-  // by id and read its actor_id column. This MUST NOT be used for auth — it
-  // is purely a denormalization for audit trails. If the lookup fails for
-  // any reason we return null and let the audit row carry a missing actor.
+  // Actor identity is loaded from the verified API-key row by the auth
+  // middleware. Reuse that trusted context rather than issuing another query.
+  // This remains audit attribution only; authorization must still be checked
+  // against the team membership repository at each protected operation.
   private async resolveActorId(req: Request): Promise<string | null> {
-    const apiKeyId = req.authContext?.apiKeyId ?? null;
-    if (!apiKeyId) return null;
-    try {
-      const result = await this.options.pool.query<{ actor_id: string | null }>(
-        'SELECT actor_id FROM api_keys WHERE id = $1',
-        [apiKeyId],
-      );
-      return result.rows[0]?.actor_id ?? null;
-    } catch (error) {
-      logger.warn('SYSTEM', 'failed to resolve actor_id for audit', {
-        apiKeyId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return null;
-    }
+    return req.authContext?.actorId ?? null;
   }
 
   private resolveQueue(lane: 'summary' | 'event'): ReturnType<ActiveServerQueueManager['getQueue']> | null {
