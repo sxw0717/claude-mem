@@ -101,6 +101,15 @@ function jsonArray(value: unknown): string[] {
   return [];
 }
 
+function projectRelativePaths(value: unknown, projectRoot: string): string[] {
+  return jsonArray(value).map(filePath => {
+    if (!path.isAbsolute(filePath)) return filePath;
+    const relative = path.relative(projectRoot, filePath);
+    if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null;
+    return relative;
+  }).filter((filePath): filePath is string => typeof filePath === 'string' && filePath.length > 0);
+}
+
 function stringValue(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
 }
@@ -396,9 +405,7 @@ export class EnterpriseMemorySync {
         continue;
       }
       const remoteId = deriveEnterpriseMemoryId(this.deviceId, row.local_id);
-      const rawMetadata = jsonObject(row.metadata);
       const localMemory = {
-        project: this.config.localProject,
         type: row.type ?? 'memory',
         title: row.title,
         subtitle: row.subtitle,
@@ -406,14 +413,13 @@ export class EnterpriseMemorySync {
         narrative: row.narrative,
         facts: jsonArray(row.facts),
         concepts: jsonArray(row.concepts),
-        files_read: jsonArray(row.files_read),
-        files_modified: jsonArray(row.files_modified),
+        files_read: projectRelativePaths(row.files_read, this.config.localProject),
+        files_modified: projectRelativePaths(row.files_modified, this.config.localProject),
         prompt_number: row.prompt_number,
         discovery_tokens: row.discovery_tokens,
         agent_type: row.agent_type,
         agent_id: row.agent_id,
         generated_by_model: row.generated_by_model,
-        metadata: rawMetadata,
       };
       const record: RemoteObservation = {
         id: remoteId,
