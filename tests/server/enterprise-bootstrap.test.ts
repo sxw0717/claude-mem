@@ -188,6 +188,22 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
       headers: { Authorization: `Bearer ${member.apiKey}` },
     });
     expect(memberRequest.status).toBe(403);
+
+    const rotated = await fetch(
+      `http://127.0.0.1:${port}/v1/projects/${owner.project.id}/members/${member.member.id}/rotate-key`,
+      { method: 'POST', headers: { Authorization: `Bearer ${owner.apiKey}` } },
+    );
+    expect(rotated.status).toBe(200);
+    const replacement = await rotated.json() as { apiKey: string };
+    const newKey = await pool.query(
+      'SELECT revoked_at FROM api_keys WHERE actor_id = $1 AND project_id = $2 ORDER BY created_at DESC LIMIT 1',
+      [member.member.id, owner.project.id],
+    );
+    expect(newKey.rows[0]?.revoked_at).toBeNull();
+    const authorizedAgain = await fetch(`http://127.0.0.1:${port}/v1/changes`, {
+      headers: { Authorization: `Bearer ${replacement.apiKey}` },
+    });
+    expect(authorizedAgain.status).toBe(200);
   });
 
   it('lets the bootstrap administrator provision additional teams atomically', async () => {
