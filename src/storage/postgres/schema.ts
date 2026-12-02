@@ -286,6 +286,8 @@ CREATE TABLE IF NOT EXISTS enterprise_users (
 );
 
 -- Singleton row serializes first-admin bootstrap attempts across server replicas.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_enterprise_users_email_lower ON enterprise_users (lower(email));
+
 CREATE TABLE IF NOT EXISTS enterprise_bootstrap_state (
   singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton = TRUE),
   completed_at TIMESTAMPTZ,
