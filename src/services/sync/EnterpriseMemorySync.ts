@@ -462,7 +462,7 @@ export class EnterpriseMemorySync {
           },
           localMemory,
         },
-        createdAt: row.created_at ?? new Date(row.created_at_epoch ?? Date.now()).toISOString(),
+        createdAt: new Date(row.created_at_epoch ?? Date.now()).toISOString(),
       };
       upserts.push({ row, record });
     }
