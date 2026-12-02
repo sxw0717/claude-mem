@@ -502,7 +502,7 @@ BEGIN
       jsonb_build_object('id', OLD.id, 'teamId', OLD.team_id, 'projectId', OLD.project_id, 'deletedAt', now())
     )
     RETURNING change_id INTO v_change_id;
-    PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', OLD.team_id, 'projectId', OLD.project_id, 'cursor', v_change_id)::text);
+    PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', OLD.team_id, 'projectId', OLD.project_id, 'cursor', v_change_id::text)::text);
   END IF;
 
   INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
