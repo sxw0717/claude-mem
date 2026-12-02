@@ -62,19 +62,19 @@ Phase 1 sync must only transfer already-saved records (and explicitly approved m
 - Preserve existing /v1/events ingestion semantics and local-only behavior.
 - Define finalized record types that may sync and fields that are redacted/excluded.
 
-### P1.2 — Identity and authorization
+### P1.2 — Identity and authorization (implemented, API-key-backed v1)
 - Add a secure first-admin/bootstrap path and invitation/member lifecycle.
 - Resolve API-key actor identity to an authenticated user where available.
 - Enforce membership checks for team/project access, not only possession of a team-scoped API key.
 - Add negative tests for cross-team and cross-project access.
 
-### P1.3 — Saved-memory synchronization
+### P1.3 — Saved-memory synchronization (implemented for observations)
 - Add a local durable outbox for saved records only (not observer inputs).
 - Add server-side transactional change feed/outbox and cursor-based pull.
 - Add retry/backoff for delivery of saved records; preserve local data on remote failure.
 - Add explicit deletion/tombstone propagation and audit events.
 
-### P1.4 — Realtime and MCP
+### P1.4 — Realtime and MCP (SSE server and local Worker listener implemented)
 - Publish change notifications after transaction commit.
 - Add SSE subscription with cursor replay through the durable feed.
 - Add MCP tools for scoped shared-memory search/read; write tools remain separately authorized.
@@ -120,12 +120,12 @@ Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing auth
 - Invitation acceptance, MFA, SCIM, account recovery, and self-service key-management UX are not implemented. Administrator-driven project key rotation and enterprise-user suspension/reactivation exist; reactivation requires newly-issued credentials.
 - Existing populated deployments need a reviewed claim/migration procedure; bootstrap intentionally refuses a database that already has teams.
 - Team-level role changes do not overwrite project-level roles; effective permissions require both team and project grants.
-- PostgreSQL integration tests now cover bootstrap concurrency, strict team/project membership enforcement, user suspension/key revocation, SSE scope filtering, and saved-memory change-feed semantics; they remain to be executed in CI.
-- CI status has not yet been observed for this draft PR; do not merge until typecheck, build, and the full test lanes pass.
+- PostgreSQL integration tests cover bootstrap concurrency, strict team/project membership enforcement, user suspension/key revocation, SSE scope filtering, and saved-memory change-feed semantics. The dedicated enterprise CI workflow has passed on the current implementation; the full CI matrix is still running.
+- Local Worker tests cover project-scoped outbox behavior, stable IDs, tombstones, and disabling the integration.
 
 ### Next package
 
-P1.2 now has an API-key-backed implementation and P1.3 has a server-side sync foundation. Keep both in Draft until CI is green, then connect the existing local CloudSync/SyncClient engine to the enterprise project-scoped endpoints. Do not create a second local flusher or enqueue/replay observer inference inputs.
+P1.2 has an API-key-backed implementation and P1.3 now connects the local Worker to the enterprise project-scoped endpoints. Remaining production work is SSO/OIDC, conflict resolution, feed retention/snapshot bootstrap, summary synchronization, and operational hardening. Do not enqueue or replay observer inference inputs.
 
 
 ### P1.3 saved-memory sync — server foundation implemented
@@ -139,7 +139,8 @@ P1.2 now has an API-key-backed implementation and P1.3 has a server-side sync fo
 
 ### P1.3 remaining
 
-- The repository already has a mature local SQLite outbox/retry engine (`CloudSync`) and cursor-atomic pull/apply engine (`SyncClient` + `SyncApply`) for the separate CMEM Pro SyncHub protocol. The enterprise PostgreSQL API is not yet wired to those components; adapt/reuse them rather than create a second flusher.
+- The current client syncs saved observations. Session summaries, user prompts, and other durable memory classes are not yet included.
 - Conflict review/resolution UI and version-aware overwrite are not implemented; conflicts are reported and never silently applied.
-- Feed retention/compaction, snapshot bootstrap for new clients, enterprise SSE client reconnect/pull integration, and end-to-end offline recovery remain.
-- The new PostgreSQL integration tests have not been executed in this session; CI status remains unverified.
+- Feed retention/compaction and snapshot bootstrap for large/new clients remain.
+- Expand end-to-end offline/reconnect tests across multiple local projects and revoked credentials.
+- Keep the enterprise outbox independent from the CMEM Pro SyncHub outbox; do not merge their acknowledgement semantics.

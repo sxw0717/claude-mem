@@ -66,12 +66,12 @@ The effective write decision requires both team and project roles to be non-view
 
 Do not enable strict enterprise RBAC until the first owner has been bootstrapped and their project-bound API key has been stored. Keep the bootstrap token secret; after successful bootstrap, the database state permanently rejects a second bootstrap. Removing the environment token after bootstrap is recommended.
 
-## Remaining Phase 1 work
+## Remaining before production sign-off
 
-1. SSO/OIDC identity binding and invitation/acceptance lifecycle.
-2. SSO/OIDC, MFA, SCIM, invitation acceptance, and browser-based recovery.
+1. SSO/OIDC identity binding, MFA, SCIM provisioning, invitation acceptance, password/session login, and account recovery.
+2. A reviewed claim/migration path for existing populated deployments; first-owner bootstrap intentionally refuses databases that already contain teams.
 3. Project ownership transfer and project deletion/archival workflows.
-4. Expand PostgreSQL integration tests to cover full member lifecycle, all cross-team/project route families, and migration from populated deployments; bootstrap concurrency, strict auth membership checks, and suspension/revocation now have focused tests.
-5. Saved-memory synchronization outbox/cursor protocol, realtime notifications, and reconnect recovery.
-6. Docker/hosted deployment documentation, backups, observability, and full CI validation.
+4. Broader browser-based administration and self-service key rotation/recovery UX.
+5. Backup/restore drills, feed retention/compaction, operational metrics, and deployment hardening.
+6. Complete the full CI matrix and real offline/reconnect end-to-end validation before merging.
 
