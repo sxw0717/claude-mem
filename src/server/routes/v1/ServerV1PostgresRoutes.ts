@@ -487,11 +487,6 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           );
           if (changed.rows.length === 0) return false;
           await client.query(
-            `UPDATE project_members SET role = $3, updated_at = now()
-             WHERE team_id = $1 AND user_id = $2`,
-            [access.teamId, userId, body.role],
-          );
-          await client.query(
             `UPDATE api_keys SET scopes = $3::jsonb, updated_at = now()
              WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL`,
             [access.teamId, userId, JSON.stringify(scopes)],
