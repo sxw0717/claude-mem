@@ -520,7 +520,7 @@ BEGIN
     )
   )
   RETURNING change_id INTO v_change_id;
-  PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', NEW.team_id, 'projectId', NEW.project_id, 'cursor', v_change_id)::text);
+  PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', NEW.team_id, 'projectId', NEW.project_id, 'cursor', v_change_id::text)::text);
   RETURN NEW;
 END;
 $function$;
