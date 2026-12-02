@@ -376,6 +376,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         }
         const email = body.email.trim().toLowerCase();
         const userId = randomUUID();
+        let createdUserId = userId;
         const rawKey = `cm_${randomBytes(32).toString('hex')}`;
         const keyHash = await hashApiKeyAsync(rawKey);
         const keyPrefix = apiKeyPrefix(rawKey);
@@ -386,7 +387,8 @@ export class ServerV1PostgresRoutes implements RouteHandler {
               'SELECT id, status FROM enterprise_users WHERE lower(email) = $1 FOR UPDATE',
               [email],
             );
-            let memberId = existing.rows[0]?.id ?? userId;
+            const memberId = existing.rows[0]?.id ?? userId;
+            createdUserId = memberId;
             if (existing.rows[0]?.status === 'suspended') {
               throw new AppError('This enterprise user is suspended', 409, 'USER_SUSPENDED');
             }
@@ -425,7 +427,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           throw error;
         }
         res.status(201).json({
-          member: { id: userId, email, displayName: body.displayName.trim(), role: body.role },
+          member: { id: createdUserId, email, displayName: body.displayName.trim(), role: body.role },
           apiKey: rawKey,
           scopes,
           warning: 'The API key is shown once. Deliver it securely to the invited user.',
