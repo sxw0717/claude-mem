@@ -247,6 +247,9 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             const state = await client.query<{ completed_at: Date | null }>(
               'SELECT completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
             );
+            if (state.rows.length === 0) {
+              throw new AppError('Enterprise bootstrap state is missing; refusing unsafe provisioning', 503, 'BOOTSTRAP_STATE_MISSING');
+            }
             if (state.rows[0]?.completed_at) {
               throw new AppError('Enterprise bootstrap has already been completed', 409, 'BOOTSTRAP_ALREADY_COMPLETED');
             }
@@ -341,7 +344,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       const teamId = this.requireTeamId(req, res);
       if (!teamId) return;
       const projectId = req.authContext?.projectId ?? null;
-      const parsed = z.object({ after: z.string().regex(/^\\d{1,19}$/).optional() }).safeParse(req.query);
+      const parsed = z.object({ after: z.string().regex(/^\d{1,19}$/).optional() }).safeParse(req.query);
       if (!parsed.success) {
         res.status(400).json({ error: 'ValidationError', issues: parsed.error.issues });
         return;
@@ -365,7 +368,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       unsubscribe = await this.notificationHub.subscribe((notice) => {
         if (closed || notice.teamId !== teamId) return;
         if (projectId && notice.projectId !== projectId) return;
-        res.write('event: advance\\ndata: ' + JSON.stringify({ cursor: notice.cursor }) + '\\n\\n');
+        res.write('event: advance\ndata: ' + JSON.stringify({ cursor: notice.cursor }) + '\n\n');
       });
       if (closed) {
         unsubscribe();
@@ -377,9 +380,9 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
-      res.write('event: ready\\ndata: ' + JSON.stringify({ after: parsed.data.after ?? '0' }) + '\\n\\n');
+      res.write('event: ready\ndata: ' + JSON.stringify({ after: parsed.data.after ?? '0' }) + '\n\n');
       heartbeat = setInterval(() => {
-        if (!closed) res.write(': keepalive\\n\\n');
+        if (!closed) res.write(': keepalive\n\n');
       }, 15_000);
       if (req.authContext?.apiKeyId) {
         authorizationCheck = setInterval(async () => {
@@ -396,7 +399,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
               [req.authContext?.apiKeyId, teamId, projectId],
             );
             if (key.rows.length === 0) {
-              res.write('event: auth_revoked\\ndata: {}\\n\\n');
+              res.write('event: auth_revoked\ndata: {}\n\n');
               res.end();
               return;
             }
@@ -413,7 +416,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
                 [teamId, req.authContext?.actorId, projectId],
               );
               if (membership.rows.length === 0) {
-                res.write('event: auth_revoked\\ndata: {}\\n\\n');
+                res.write('event: auth_revoked\ndata: {}\n\n');
                 res.end();
               }
             }
@@ -427,7 +430,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       }
       maxLifetime = setTimeout(() => {
         if (closed) return;
-        res.write('event: reconnect\\ndata: {}\\n\\n');
+        res.write('event: reconnect\ndata: {}\n\n');
         res.end();
       }, 5 * 60_000);
     }));
@@ -601,6 +604,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           res.status(400).json({ error: 'ValidationError', message: 'A different enterprise userId is required' });
           return;
         }
+        let previousStatus: 'active' | 'suspended' = 'active';
         try {
           await withPostgresTransaction(this.options.pool, async (client) => {
             const state = await client.query<{ admin_user_id: string | null }>(
@@ -612,12 +616,32 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             if (state.rows[0]?.admin_user_id === userId) {
               throw new AppError('The bootstrap administrator cannot be suspended through this endpoint', 409, 'BOOTSTRAP_ADMIN_PROTECTED');
             }
-            const target = await client.query<{ id: string }>(
-              'SELECT id FROM enterprise_users WHERE id = $1 FOR UPDATE',
+            const target = await client.query<{ id: string; status: 'active' | 'suspended' }>(
+              'SELECT id, status FROM enterprise_users WHERE id = $1 FOR UPDATE',
               [userId],
             );
             if (target.rows.length === 0) {
               throw new AppError('Enterprise user not found', 404, 'ENTERPRISE_USER_NOT_FOUND');
+            }
+            previousStatus = target.rows[0]!.status;
+            if (body.status === 'suspended') {
+              const soleOwner = await client.query<{ team_id: string }>(
+                `SELECT t.id AS team_id
+                 FROM teams t
+                 INNER JOIN team_members tm ON tm.team_id = t.id
+                 WHERE tm.user_id = $1 AND tm.role = 'owner'
+                   AND (SELECT count(*) FROM team_members owners
+                        WHERE owners.team_id = t.id AND owners.role = 'owner') = 1
+                 FOR UPDATE OF t`,
+                [userId],
+              );
+              if (soleOwner.rows.length > 0) {
+                throw new AppError(
+                  'Transfer team ownership before suspending this user',
+                  409,
+                  'USER_IS_SOLE_TEAM_OWNER',
+                );
+              }
             }
             await client.query(
               'UPDATE enterprise_users SET status = $2, updated_at = now() WHERE id = $1',
@@ -646,7 +670,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           userId,
           status: body.status,
           credentialsRevoked: body.status === 'suspended',
-          reactivationRequiresNewKey: body.status === 'active',
+          reactivationRequiresNewKey: body.status === 'active' && previousStatus === 'suspended',
         });
       },
     ));
@@ -977,6 +1001,20 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         projectRole: auth.projectRole,
       };
     };
+
+    app.get('/v1/projects/:projectId/members', readAuth, this.asyncHandler(async (req, res) => {
+      const access = await resolveProjectAdministrator(req, res);
+      if (!access) return;
+      const result = await this.options.pool.query(
+        `SELECT eu.id, eu.email, eu.display_name, eu.status, pm.role, pm.created_at
+         FROM project_members pm
+         INNER JOIN enterprise_users eu ON eu.id = pm.user_id
+         WHERE pm.team_id = $1 AND pm.project_id = $2
+         ORDER BY pm.created_at ASC, eu.email ASC`,
+        [access.teamId, access.projectId],
+      );
+      res.status(200).json({ members: result.rows });
+    }));
 
     app.post('/v1/projects/:projectId/members', keyIssuerAuth, this.handleCreate(
       z.object({
