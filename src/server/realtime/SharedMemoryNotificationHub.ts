@@ -25,10 +25,10 @@ export class SharedMemoryNotificationHub {
 
   constructor(private readonly pool: PostgresPool) {}
 
-  subscribe(callback: (notice: SharedMemoryChangeNotice) => void): () => void {
+  async subscribe(callback: (notice: SharedMemoryChangeNotice) => void): Promise<() => void> {
     if (this.closed) throw new Error('Shared memory notification hub is closed');
     this.subscribers.add(callback);
-    void this.ensureListening();
+    await this.ensureListening();
     let subscribed = true;
     return () => {
       if (!subscribed) return;
