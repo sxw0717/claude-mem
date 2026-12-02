@@ -18,6 +18,8 @@ export interface AuthContext {
   projectId: string | null;
   scopes: string[];
   apiKeyId: string | null;
+  /** Actor identity recorded when the API key was issued (Postgres backend). */
+  actorId?: string | null;
   mode: 'api-key' | 'local-dev';
 }
 
