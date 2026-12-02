@@ -187,4 +187,39 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     expect(memberRequest.status).toBe(403);
   });
 
+  it('lets the bootstrap administrator provision additional teams atomically', async () => {
+    const boot = await provision('test-only-enterprise-bootstrap-token-32chars');
+    expect(boot.status).toBe(201);
+    const owner = await boot.json() as { admin: { id: string }; apiKey: string };
+
+    const response = await fetch(`http://127.0.0.1:${port}/v1/teams`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${owner.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Product', projectName: 'Product Memory' }),
+    });
+    expect(response.status).toBe(201);
+    const body = await response.json() as {
+      team: { id: string; name: string };
+      project: { id: string; teamId: string; name: string };
+      apiKey: string;
+    };
+    expect(body.team.name).toBe('Product');
+    expect(body.project.teamId).toBe(body.team.id);
+
+    const memberships = await pool.query(
+      `SELECT tm.role AS team_role, pm.role AS project_role
+       FROM team_members tm
+       JOIN project_members pm ON pm.user_id = tm.user_id
+       WHERE tm.team_id = $1 AND tm.user_id = $2 AND pm.project_id = $3`,
+      [body.team.id, owner.admin.id, body.project.id],
+    );
+    expect(memberships.rows).toEqual([{ team_role: 'owner', project_role: 'owner' }]);
+
+    const key = await pool.query('SELECT key_hash, actor_id FROM api_keys WHERE team_id = $1 AND project_id = $2', [
+      body.team.id, body.project.id,
+    ]);
+    expect(key.rows[0].actor_id).toBe(owner.admin.id);
+    expect(await verifyRawKeyAgainstStoredHashAsync(body.apiKey, key.rows[0].key_hash)).toBe(true);
+  });
+
 });
