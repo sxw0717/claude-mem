@@ -654,8 +654,9 @@ export class ServerV1PostgresRoutes implements RouteHandler {
               );
             }
             await client.query(
-              'INSERT INTO audit_log (id, actor_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6::jsonb)',
-              [randomUUID(), actorId, body.status === 'suspended' ? 'enterprise.user.suspend' : 'enterprise.user.activate',
+              'INSERT INTO audit_log (id, actor_id, api_key_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)',
+              [randomUUID(), actorId, req.authContext?.apiKeyId ?? null,
+                body.status === 'suspended' ? 'enterprise.user.suspend' : 'enterprise.user.activate',
                 'enterprise_user', userId, JSON.stringify({ status: body.status })],
             );
           });
