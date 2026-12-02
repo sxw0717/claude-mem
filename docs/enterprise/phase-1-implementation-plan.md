@@ -117,10 +117,10 @@ Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing auth
 ### P1.2 remaining before production sign-off
 
 - This is API-key identity, not SSO/OIDC. Email values are admin-provisioned labels and are not verified.
-- Invitation acceptance, MFA, SCIM, account recovery, key rotation UX, and enterprise-user suspension are not implemented.
+- Invitation acceptance, MFA, SCIM, account recovery, and key rotation UX are not implemented. Enterprise-user suspension/reactivation now exists; reactivation requires newly-issued credentials.
 - Existing populated deployments need a reviewed claim/migration procedure; bootstrap intentionally refuses a database that already has teams.
-- Team-level role changes apply across the member's project memberships; project-level role APIs allow individual project access to be changed independently.
-- PostgreSQL integration tests for concurrent bootstrap, team lifecycle, ownership transfer, revocation, and cross-project isolation remain to be run/added.
+- Team-level role changes do not overwrite project-level roles; effective permissions require both team and project grants.
+- PostgreSQL integration tests now cover bootstrap concurrency, strict team/project membership enforcement, user suspension/key revocation, SSE scope filtering, and saved-memory change-feed semantics; they remain to be executed in CI.
 - CI status has not yet been observed for this draft PR; do not merge until typecheck, build, and the full test lanes pass.
 
 ### Next package
