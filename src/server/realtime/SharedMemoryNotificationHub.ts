@@ -45,7 +45,11 @@ export class SharedMemoryNotificationHub {
   }
 
   private async ensureListening(): Promise<void> {
-    if (this.closed || this.listener || this.connecting || this.subscribers.size === 0) return;
+    if (this.closed || this.listener || this.subscribers.size === 0) return;
+    if (this.connecting) {
+      await this.connecting;
+      return;
+    }
     this.connecting = this.connectListener().finally(() => {
       this.connecting = null;
     });
