@@ -688,7 +688,7 @@ export class EnterpriseMemorySync {
               files_modified: filesModified,
               agent_type: agentType,
               agent_id: agentId,
-              metadata: storedMetadata,
+              metadata,
               text,
             } as ParsedObservation & { text?: string | null },
             promptNumber: promptNumber ?? 0,
