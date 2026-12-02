@@ -170,6 +170,11 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     ');',
   ].join('\n'));
 
+  const stateColumns = db.prepare('PRAGMA table_info(enterprise_memory_sync_state)').all() as Array<{ name: string }>;
+  if (!stateColumns.some(column => column.name === 'enabled')) {
+    db.exec('ALTER TABLE enterprise_memory_sync_state ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))');
+  }
+
   const existing = db.prepare(
     'SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1',
   ).get() as { local_project: string } | undefined;
@@ -182,7 +187,10 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
   db.prepare('UPDATE enterprise_memory_sync_state SET enabled = 1 WHERE singleton = 1').run();
 
   db.exec([
-    'CREATE TRIGGER IF NOT EXISTS enterprise_memory_observations_ai',
+    'DROP TRIGGER IF EXISTS enterprise_memory_observations_ai;',
+    'DROP TRIGGER IF EXISTS enterprise_memory_observations_au;',
+    'DROP TRIGGER IF EXISTS enterprise_memory_observations_ad;',
+    'CREATE TRIGGER enterprise_memory_observations_ai',
     'AFTER INSERT ON observations',
     'WHEN NEW.origin_device_id IS NULL AND NEW.origin_local_id IS NULL',
     '  AND NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1)',
@@ -192,7 +200,7 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     "  VALUES (NEW.id, 'upsert', COALESCE((SELECT revision FROM enterprise_memory_outbox WHERE local_id = NEW.id), (SELECT revision FROM enterprise_memory_sync_ack WHERE local_id = NEW.id), 0) + 1, NEW.project, NULL, NEW.sync_rev, CAST(strftime('%s', 'now') AS INTEGER) * 1000, NULL)",
     '  ON CONFLICT(local_id) DO UPDATE SET operation = \'upsert\', revision = enterprise_memory_outbox.revision + 1, project = excluded.project, remote_id = NULL, source_sync_rev = excluded.source_sync_rev, updated_at_epoch = excluded.updated_at_epoch, blocked_reason = NULL;',
     'END;',
-    'CREATE TRIGGER IF NOT EXISTS enterprise_memory_observations_au',
+    'CREATE TRIGGER enterprise_memory_observations_au',
     'AFTER UPDATE OF project, text, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, metadata ON observations',
     'WHEN OLD.origin_device_id IS NULL AND NEW.origin_device_id IS NULL',
     '  AND (OLD.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1) OR NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1))',
@@ -202,7 +210,7 @@ export function installEnterpriseMemorySyncSchema(db: Database, localProject: st
     "  VALUES (NEW.id, CASE WHEN NEW.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1) THEN 'upsert' ELSE 'delete' END, COALESCE((SELECT revision FROM enterprise_memory_outbox WHERE local_id = NEW.id), (SELECT revision FROM enterprise_memory_sync_ack WHERE local_id = NEW.id), 0) + 1, NEW.project, NULL, NEW.sync_rev, CAST(strftime('%s', 'now') AS INTEGER) * 1000, NULL)",
     "  ON CONFLICT(local_id) DO UPDATE SET operation = excluded.operation, revision = enterprise_memory_outbox.revision + 1, project = excluded.project, remote_id = NULL, source_sync_rev = excluded.source_sync_rev, updated_at_epoch = excluded.updated_at_epoch, blocked_reason = NULL;",
     'END;',
-    'CREATE TRIGGER IF NOT EXISTS enterprise_memory_observations_ad',
+    'CREATE TRIGGER enterprise_memory_observations_ad',
     'AFTER DELETE ON observations',
     'WHEN (OLD.project = (SELECT local_project FROM enterprise_memory_sync_state WHERE singleton = 1))',
     '  AND (SELECT applying_remote FROM enterprise_memory_sync_state WHERE singleton = 1) = 0 AND (SELECT enabled FROM enterprise_memory_sync_state WHERE singleton = 1) = 1',
@@ -229,6 +237,15 @@ export function disableEnterpriseMemorySync(db: Database): void {
     "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'enterprise_memory_sync_state'",
   ).get() as { present: number } | undefined;
   if (!exists) return;
+  const columns = db.prepare('PRAGMA table_info(enterprise_memory_sync_state)').all() as Array<{ name: string }>;
+  if (!columns.some(column => column.name === 'enabled')) {
+    db.exec('ALTER TABLE enterprise_memory_sync_state ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))');
+  }
+  db.exec([
+    'DROP TRIGGER IF EXISTS enterprise_memory_observations_ai;',
+    'DROP TRIGGER IF EXISTS enterprise_memory_observations_au;',
+    'DROP TRIGGER IF EXISTS enterprise_memory_observations_ad;',
+  ].join('\n'));
   db.prepare('UPDATE enterprise_memory_sync_state SET enabled = 0, applying_remote = 0 WHERE singleton = 1').run();
 }
 
