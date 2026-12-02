@@ -11,6 +11,7 @@ Status: initial API-key-backed enterprise identity and team/project authorizatio
 - Team member APIs: list, add, change role, remove. Adding a member requires a project ID and issues a project-bound API key shown once. A user already in the team can be added to another project.
 - Project provisioning API: `POST /v1/teams/:teamId/projects`, which creates a project, records the creator's project membership, and returns a project-bound key.
 - Member removal revokes that user's active keys for the team in the same transaction. Role changes update membership and active key scopes.
+- Generic shared-actor read-only key delegation (`POST /v1/keys`) is disabled in strict enterprise RBAC mode to avoid issuing unnamed credentials attributed to the issuer.
 - Membership, project creation, and bootstrap changes are audited.
 - Team owner cannot be demoted or removed by ordinary member operations. Only the owner can grant the team-admin role.
 
