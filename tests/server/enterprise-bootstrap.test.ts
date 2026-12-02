@@ -17,10 +17,13 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
   let server: Server;
   let port: number;
   let previousToken: string | undefined;
+  let previousRbac: string | undefined;
 
   beforeEach(async () => {
     previousToken = process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN;
+    previousRbac = process.env.CLAUDE_MEM_ENTERPRISE_RBAC;
     process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN = 'test-only-enterprise-bootstrap-token-32chars';
+    process.env.CLAUDE_MEM_ENTERPRISE_RBAC = '1';
     schema = await createIsolatedSchema(databaseUrl!, 'cm_enterprise_bootstrap');
     pool = poolForSchema(databaseUrl!, schema);
     await bootstrapServerPostgresSchema(pool, 'off');
@@ -56,6 +59,8 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     if (schema) await dropSchema(databaseUrl!, schema);
     if (previousToken === undefined) delete process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN;
     else process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN = previousToken;
+    if (previousRbac === undefined) delete process.env.CLAUDE_MEM_ENTERPRISE_RBAC;
+    else process.env.CLAUDE_MEM_ENTERPRISE_RBAC = previousRbac;
   });
 
   const provision = (token: string) => fetch(`http://127.0.0.1:${port}/v1/bootstrap`, {
@@ -122,4 +127,61 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
       (SELECT count(*)::int FROM api_keys) AS keys`);
     expect(counts.rows[0]).toEqual({ users: 1, teams: 1, projects: 1, keys: 1 });
   });
+  it('lets only the bootstrap administrator suspend users and permanently revokes their keys', async () => {
+    const boot = await provision('test-only-enterprise-bootstrap-token-32chars');
+    expect(boot.status).toBe(201);
+    const owner = await boot.json() as {
+      admin: { id: string };
+      team: { id: string };
+      project: { id: string };
+      apiKey: string;
+    };
+
+    const addMember = await fetch(`http://127.0.0.1:${port}/v1/teams/${owner.team.id}/members`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${owner.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'member@example.test',
+        displayName: 'Team Member',
+        projectId: owner.project.id,
+        role: 'member',
+      }),
+    });
+    expect(addMember.status).toBe(201);
+    const member = await addMember.json() as { member: { id: string }; apiKey: string };
+
+    const suspend = (status: 'active' | 'suspended') => fetch(
+      `http://127.0.0.1:${port}/v1/enterprise/users/${member.member.id}/status`,
+      {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${owner.apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      },
+    );
+
+    const suspended = await suspend('suspended');
+    expect(suspended.status).toBe(200);
+    expect(await suspended.json()).toMatchObject({ userId: member.member.id, status: 'suspended', credentialsRevoked: true });
+    const keyAfterSuspend = await pool.query(
+      'SELECT revoked_at FROM api_keys WHERE actor_id = $1',
+      [member.member.id],
+    );
+    expect(keyAfterSuspend.rows.length).toBeGreaterThan(0);
+    expect(keyAfterSuspend.rows.every(row => row.revoked_at !== null)).toBe(true);
+
+    const reactivated = await suspend('active');
+    expect(reactivated.status).toBe(200);
+    expect(await reactivated.json()).toMatchObject({ userId: member.member.id, status: 'active', reactivationRequiresNewKey: true });
+    const keyAfterReactivate = await pool.query(
+      'SELECT revoked_at FROM api_keys WHERE actor_id = $1',
+      [member.member.id],
+    );
+    expect(keyAfterReactivate.rows.every(row => row.revoked_at !== null)).toBe(true);
+
+    const memberRequest = await fetch(`http://127.0.0.1:${port}/v1/info`, {
+      headers: { Authorization: `Bearer ${member.apiKey}` },
+    });
+    expect(memberRequest.status).toBe(403);
+  });
+
 });
