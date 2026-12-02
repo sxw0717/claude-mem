@@ -408,6 +408,89 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       return { teamId, actorId: auth.actorId, role: auth.teamRole };
     };
 
+    // The first bootstrap administrator is the single enterprise-level
+    // administrator for this single-enterprise deployment. Team owners must
+    // not gain global user-suspension privileges merely by owning a team.
+    const assertEnterpriseAdministrator = async (req: Request, res: Response): Promise<string | null> => {
+      const actorId = req.authContext?.actorId;
+      if (!actorId) {
+        res.status(403).json({ error: 'Forbidden', message: 'A verified enterprise user identity is required' });
+        return null;
+      }
+      const result = await this.options.pool.query<{ admin_user_id: string | null }>(
+        'SELECT admin_user_id FROM enterprise_bootstrap_state WHERE singleton = TRUE',
+      );
+      if (result.rows[0]?.admin_user_id !== actorId) {
+        res.status(403).json({ error: 'Forbidden', message: 'Enterprise administrator privileges are required' });
+        return null;
+      }
+      return actorId;
+    };
+
+    // Suspend/restore enterprise identities. Suspension revokes every active
+    // key in the same transaction; reactivation never resurrects credentials.
+    // The bootstrap administrator is protected from self-lockout and must be
+    // recovered operationally by the database owner if compromised.
+    app.patch('/v1/enterprise/users/:userId/status', keyIssuerAuth, this.handleCreate(
+      z.object({ status: z.enum(['active', 'suspended']) }),
+      async (req, res, body) => {
+        const actorId = await assertEnterpriseAdministrator(req, res);
+        if (!actorId) return;
+        const userId = this.routeParam(req.params.userId);
+        if (!userId || userId === actorId) {
+          res.status(400).json({ error: 'ValidationError', message: 'A different enterprise userId is required' });
+          return;
+        }
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const state = await client.query<{ admin_user_id: string | null }>(
+              'SELECT admin_user_id FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+            );
+            if (state.rows[0]?.admin_user_id !== actorId) {
+              throw new AppError('Enterprise administrator privileges changed; reload and retry', 403, 'ENTERPRISE_ADMIN_REQUIRED');
+            }
+            if (state.rows[0]?.admin_user_id === userId) {
+              throw new AppError('The bootstrap administrator cannot be suspended through this endpoint', 409, 'BOOTSTRAP_ADMIN_PROTECTED');
+            }
+            const target = await client.query<{ id: string }>(
+              'SELECT id FROM enterprise_users WHERE id = $1 FOR UPDATE',
+              [userId],
+            );
+            if (target.rows.length === 0) {
+              throw new AppError('Enterprise user not found', 404, 'ENTERPRISE_USER_NOT_FOUND');
+            }
+            await client.query(
+              'UPDATE enterprise_users SET status = $2, updated_at = now() WHERE id = $1',
+              [userId, body.status],
+            );
+            if (body.status === 'suspended') {
+              await client.query(
+                'UPDATE api_keys SET revoked_at = now(), updated_at = now() WHERE actor_id = $1 AND revoked_at IS NULL',
+                [userId],
+              );
+            }
+            await client.query(
+              'INSERT INTO audit_log (id, actor_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6::jsonb)',
+              [randomUUID(), actorId, body.status === 'suspended' ? 'enterprise.user.suspend' : 'enterprise.user.activate',
+                'enterprise_user', userId, JSON.stringify({ status: body.status })],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+        res.status(200).json({
+          userId,
+          status: body.status,
+          credentialsRevoked: body.status === 'suspended',
+          reactivationRequiresNewKey: body.status === 'active',
+        });
+      },
+    ));
+
     // Team membership administration is enabled only when strict enterprise
     // RBAC is active; the auth middleware verifies actor membership first.
     app.get('/v1/teams/:teamId/members', keyIssuerAuth, this.asyncHandler(async (req, res) => {
