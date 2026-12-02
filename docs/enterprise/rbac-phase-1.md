@@ -16,7 +16,7 @@ Status: initial API-key-backed enterprise identity and team/project authorizatio
 - Member removal revokes that user's active keys for the team in the same transaction. Team role changes update team membership and key scopes without silently promoting project roles; effective write access requires non-viewer roles at both levels.
 - Generic shared-actor read-only key delegation (`POST /v1/keys`) is disabled in strict enterprise RBAC mode to avoid issuing unnamed credentials attributed to the issuer.
 - Membership, project creation, ownership transfer, bootstrap, and enterprise user status changes are audited.
-- `PATCH /v1/enterprise/users/:userId/status` is restricted to the bootstrap enterprise administrator. Suspending a user revokes all of their active API keys transactionally; reactivation does not restore revoked keys.
+- `PATCH /v1/enterprise/users/:userId/status` is restricted to the bootstrap enterprise administrator. Suspending a user revokes all of their active API keys transactionally; reactivation does not restore revoked keys. A sole team owner cannot be suspended until ownership is transferred, preventing teams from being stranded without an active owner.
 - Team owner cannot be demoted or removed by ordinary member operations. Only the owner can grant the team-admin role.
 
 ## First deployment
