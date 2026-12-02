@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import pg from 'pg';
+import { bootstrapServerPostgresSchema } from '../../../src/storage/postgres/schema.js';
+import { createIsolatedSchema, dropSchema, poolForSchema } from '../../sdk/pg-isolation.js';
+
+const databaseUrl = process.env.CLAUDE_MEM_TEST_POSTGRES_URL;
+
+describe('saved-memory change feed', () => {
+  if (!databaseUrl) {
+    it.skip('requires CLAUDE_MEM_TEST_POSTGRES_URL', () => {});
+    return;
+  }
+
+  let pool: pg.Pool;
+  let schema: string;
+
+  beforeEach(async () => {
+    schema = await createIsolatedSchema(databaseUrl, 'cm_memory_changes');
+    pool = poolForSchema(databaseUrl, schema);
+    await bootstrapServerPostgresSchema(pool, 'off');
+    await pool.query("INSERT INTO teams (id, name) VALUES ('team-1', 'Team')");
+    await pool.query("INSERT INTO projects (id, team_id, name) VALUES ('project-1', 'team-1', 'Project')");
+  });
+
+  afterEach(async () => {
+    await pool.end();
+    await dropSchema(databaseUrl, schema);
+  });
+
+  it('records saved insert/update/delete changes but ignores embedding-only updates', async () => {
+    await pool.query(
+      `INSERT INTO observations (id, team_id, project_id, kind, content, metadata)
+       VALUES ('memory-1', 'team-1', 'project-1', 'fact', 'first saved value', '{"source":"manual"}'::jsonb)`,
+    );
+
+    await pool.query(
+      "UPDATE observations SET embedding = '{}'::jsonb WHERE id = 'memory-1'",
+    );
+    let changes = await pool.query(
+      'SELECT change_id::text AS cursor, operation, record FROM shared_memory_changes ORDER BY change_id',
+    );
+    expect(changes.rows).toHaveLength(1);
+    expect(changes.rows[0]?.operation).toBe('upsert');
+    expect(changes.rows[0]?.record.content).toBe('first saved value');
+
+    await pool.query("UPDATE observations SET content = 'edited saved value' WHERE id = 'memory-1'");
+    await pool.query("DELETE FROM observations WHERE id = 'memory-1'");
+
+    changes = await pool.query(
+      'SELECT change_id::text AS cursor, operation, record FROM shared_memory_changes ORDER BY change_id',
+    );
+    expect(changes.rows).toHaveLength(3);
+    expect(changes.rows.map(row => row.operation)).toEqual(['upsert', 'upsert', 'delete']);
+    expect(changes.rows[1]?.record.content).toBe('edited saved value');
+    expect(changes.rows[2]?.record.id).toBe('memory-1');
+    expect(changes.rows[0]?.cursor).toBe('1');
+    expect(changes.rows[1]?.cursor).toBe('2');
+    expect(changes.rows[2]?.cursor).toBe('3');
+  });
+
+  it('rolls back the change-feed row with the observation transaction', async () => {
+    await pool.query('BEGIN');
+    await pool.query(
+      `INSERT INTO observations (id, team_id, project_id, kind, content)
+       VALUES ('rolled-back-memory', 'team-1', 'project-1', 'fact', 'must not escape rollback')`,
+    );
+    await pool.query('ROLLBACK');
+
+    const result = await pool.query('SELECT change_id FROM shared_memory_changes');
+    expect(result.rows).toHaveLength(0);
+    const observations = await pool.query(
+      "SELECT id FROM observations WHERE id = 'rolled-back-memory'",
+    );
+    expect(observations.rows).toHaveLength(0);
+  });
+
+  it('emits a tombstone under the old scope when a saved memory changes project', async () => {
+    await pool.query("INSERT INTO projects (id, team_id, name) VALUES ('project-2', 'team-1', 'Second')");
+    await pool.query(
+      `INSERT INTO observations (id, team_id, project_id, kind, content)
+       VALUES ('moving-memory', 'team-1', 'project-1', 'fact', 'move me')`,
+    );
+    await pool.query(
+      "UPDATE observations SET project_id = 'project-2' WHERE id = 'moving-memory'",
+    );
+
+    const result = await pool.query(
+      'SELECT project_id, operation FROM shared_memory_changes WHERE observation_id = $1 ORDER BY change_id',
+      ['moving-memory'],
+    );
+    expect(result.rows.map(row => [row.project_id, row.operation])).toEqual([
+      ['project-1', 'upsert'],
+      ['project-1', 'delete'],
+      ['project-2', 'upsert'],
+    ]);
+  });
+});
