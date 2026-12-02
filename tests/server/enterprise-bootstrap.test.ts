@@ -174,6 +174,13 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     );
     expect(keyAfterSuspend.rows.length).toBeGreaterThan(0);
     expect(keyAfterSuspend.rows.every(row => row.revoked_at !== null)).toBe(true);
+    const suspensionAudit = await pool.query(
+      "SELECT actor_id, api_key_id FROM audit_log WHERE action = 'enterprise.user.suspend' AND resource_id = $1",
+      [member.member.id],
+    );
+    expect(suspensionAudit.rows).toHaveLength(1);
+    expect(suspensionAudit.rows[0].actor_id).toBe(owner.admin.id);
+    expect(suspensionAudit.rows[0].api_key_id).not.toBeNull();
 
     const reactivated = await suspend('active');
     expect(reactivated.status).toBe(200);
