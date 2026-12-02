@@ -41,7 +41,7 @@ Required scope: memories:read.
 
 ### Realtime wake-up
 
-GET /v1/changes/stream?after=<last-applied-cursor>
+GET /v1/changes/stream?after=CURSOR
 
 Required scope: memories:read.
 
