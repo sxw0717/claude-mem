@@ -267,6 +267,10 @@ export class ServerV1PostgresRoutes implements RouteHandler {
               'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
               [projectId, teamId, body.projectName.trim()],
             );
+            await client.query(
+              "INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+              [projectId, teamId, userId],
+            );
             const keyId = randomUUID();
             await client.query(
               `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
@@ -365,6 +369,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       z.object({
         email: z.string().email().max(320),
         displayName: z.string().min(1).max(120),
+        projectId: z.string().min(1).max(128),
         role: z.enum(['admin', 'member', 'viewer']).default('member'),
       }),
       async (req, res, body) => {
@@ -383,6 +388,13 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
         try {
           await withPostgresTransaction(this.options.pool, async (client) => {
+            const project = await client.query(
+              'SELECT id FROM projects WHERE id = $1 AND team_id = $2',
+              [body.projectId, access.teamId],
+            );
+            if (project.rows.length === 0) {
+              throw new AppError('Project not found in this team', 404, 'PROJECT_NOT_FOUND');
+            }
             const existing = await client.query<{ id: string; status: string }>(
               'SELECT id, status FROM enterprise_users WHERE lower(email) = $1 FOR UPDATE',
               [email],
@@ -409,9 +421,13 @@ export class ServerV1PostgresRoutes implements RouteHandler {
               throw new AppError('User is already a member of this team', 409, 'MEMBER_ALREADY_EXISTS');
             }
             await client.query(
-              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, actor_id, scopes)
-               VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
-              [randomUUID(), keyHash, keyPrefix, access.teamId, memberId, JSON.stringify(scopes)],
+              'INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, $4)',
+              [body.projectId, access.teamId, memberId, body.role],
+            );
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+              [randomUUID(), keyHash, keyPrefix, access.teamId, body.projectId, memberId, JSON.stringify(scopes)],
             );
             await client.query(
               `INSERT INTO audit_log (id, team_id, actor_id, api_key_id, action, resource_type, resource_id, details)
@@ -427,7 +443,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           throw error;
         }
         res.status(201).json({
-          member: { id: createdUserId, email, displayName: body.displayName.trim(), role: body.role },
+          member: { id: createdUserId, email, displayName: body.displayName.trim(), role: body.role, projectId: body.projectId },
           apiKey: rawKey,
           scopes,
           warning: 'The API key is shown once. Deliver it securely to the invited user.',
@@ -458,6 +474,11 @@ export class ServerV1PostgresRoutes implements RouteHandler {
             [access.teamId, userId, body.role],
           );
           if (changed.rows.length === 0) return false;
+          await client.query(
+            `UPDATE project_members SET role = $3, updated_at = now()
+             WHERE team_id = $1 AND user_id = $2`,
+            [access.teamId, userId, body.role],
+          );
           await client.query(
             `UPDATE api_keys SET scopes = $3::jsonb, updated_at = now()
              WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL`,
@@ -492,6 +513,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           [access.teamId, userId],
         );
         if (result.rows.length === 0) return false;
+        await client.query('DELETE FROM project_members WHERE team_id = $1 AND user_id = $2', [access.teamId, userId]);
         await client.query(
           'UPDATE api_keys SET revoked_at = now(), updated_at = now() WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL',
           [access.teamId, userId],
