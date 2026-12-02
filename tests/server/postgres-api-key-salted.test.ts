@@ -318,14 +318,18 @@ describe('postgres API key storage (#2541 salted scrypt)', () => {
   describe('enterprise membership authorization', () => {
     async function authorize(input: {
       role: string | null;
+      teamRole?: string | null;
+      projectRole?: string | null;
       requiredScopes: string[];
     }): Promise<{ status: number; nextCalled: boolean; context?: Request['authContext'] }> {
-      const rawKey = `cmem_enterprise-rbac-${input.role ?? 'missing'}-${input.requiredScopes.join('-')}-0123456789`;
+      const teamRole = input.teamRole === undefined ? input.role : input.teamRole;
+      const projectRole = input.projectRole === undefined ? input.role : input.projectRole;
+      const rawKey = `cmem_enterprise-rbac-${teamRole ?? 'missing'}-${projectRole ?? 'missing'}-${input.requiredScopes.join('-')}-0123456789`;
       const { pool } = mockPool([
         { match: isPrefixLookup, rows: [saltedRow(rawKey, { actor_id: 'user-1', project_id: 'project-1', scopes: ['memories:read', 'memories:write'] })] },
         {
           match: sql => /FROM team_members tm/.test(sql),
-          rows: input.role ? [{ team_role: input.role, project_role: input.role }] : [],
+          rows: teamRole && projectRole ? [{ team_role: teamRole, project_role: projectRole }] : [],
         },
       ]);
       const previous = process.env.CLAUDE_MEM_ENTERPRISE_RBAC;
@@ -377,6 +381,22 @@ describe('postgres API key storage (#2541 salted scrypt)', () => {
       const write = await authorize({ role: 'viewer', requiredScopes: ['memories:write'] });
       expect(write.status).toBe(403);
       expect(write.nextCalled).toBe(false);
+
+      const projectViewer = await authorize({
+        role: 'member',
+        teamRole: 'member',
+        projectRole: 'viewer',
+        requiredScopes: ['memories:write'],
+      });
+      expect(projectViewer.status).toBe(403);
+
+      const teamViewer = await authorize({
+        role: 'member',
+        teamRole: 'viewer',
+        projectRole: 'admin',
+        requiredScopes: ['memories:write'],
+      });
+      expect(teamViewer.status).toBe(403);
     });
 
     it('rejects enterprise team-scoped keys without a project binding', async () => {
