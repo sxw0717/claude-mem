@@ -341,7 +341,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       const teamId = this.requireTeamId(req, res);
       if (!teamId) return;
       const projectId = req.authContext?.projectId ?? null;
-      const parsed = z.object({ after: z.string().regex(/^\\d{1,19}$/).optional() }).safeParse(req.query);
+      const parsed = z.object({ after: z.string().regex(/^\d{1,19}$/).optional() }).safeParse(req.query);
       if (!parsed.success) {
         res.status(400).json({ error: 'ValidationError', issues: parsed.error.issues });
         return;
@@ -365,7 +365,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       unsubscribe = await this.notificationHub.subscribe((notice) => {
         if (closed || notice.teamId !== teamId) return;
         if (projectId && notice.projectId !== projectId) return;
-        res.write('event: advance\\ndata: ' + JSON.stringify({ cursor: notice.cursor }) + '\\n\\n');
+        res.write('event: advance\ndata: ' + JSON.stringify({ cursor: notice.cursor }) + '\n\n');
       });
       if (closed) {
         unsubscribe();
@@ -377,9 +377,9 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
-      res.write('event: ready\\ndata: ' + JSON.stringify({ after: parsed.data.after ?? '0' }) + '\\n\\n');
+      res.write('event: ready\ndata: ' + JSON.stringify({ after: parsed.data.after ?? '0' }) + '\n\n');
       heartbeat = setInterval(() => {
-        if (!closed) res.write(': keepalive\\n\\n');
+        if (!closed) res.write(': keepalive\n\n');
       }, 15_000);
       if (req.authContext?.apiKeyId) {
         authorizationCheck = setInterval(async () => {
@@ -396,7 +396,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
               [req.authContext?.apiKeyId, teamId, projectId],
             );
             if (key.rows.length === 0) {
-              res.write('event: auth_revoked\\ndata: {}\\n\\n');
+              res.write('event: auth_revoked\ndata: {}\n\n');
               res.end();
               return;
             }
@@ -413,7 +413,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
                 [teamId, req.authContext?.actorId, projectId],
               );
               if (membership.rows.length === 0) {
-                res.write('event: auth_revoked\\ndata: {}\\n\\n');
+                res.write('event: auth_revoked\ndata: {}\n\n');
                 res.end();
               }
             }
@@ -427,7 +427,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       }
       maxLifetime = setTimeout(() => {
         if (closed) return;
-        res.write('event: reconnect\\ndata: {}\\n\\n');
+        res.write('event: reconnect\ndata: {}\n\n');
         res.end();
       }, 5 * 60_000);
     }));
