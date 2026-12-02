@@ -34,6 +34,7 @@ import {
 import { requirePostgresServerAuth } from '../../middleware/postgres-auth.js';
 import { PostgresDataDeletionRepository } from '../../../storage/postgres/data-deletion.js';
 import { requestIdMiddleware } from '../../middleware/request-id.js';
+import { SharedMemoryNotificationHub } from '../../realtime/SharedMemoryNotificationHub.js';
 import type { ActiveServerQueueManager } from '../../runtime/ActiveServerQueueManager.js';
 import type { ServerQueueManager } from '../../runtime/types.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -176,8 +177,10 @@ function responseWaitSignal(res: Response): { signal: AbortSignal; dispose: () =
 export class ServerV1PostgresRoutes implements RouteHandler {
   private readonly ingestEvents: IngestEventsService;
   private readonly endSession: EndSessionService;
+  private readonly notificationHub: SharedMemoryNotificationHub;
 
   constructor(private readonly options: ServerV1PostgresRoutesOptions) {
+    this.notificationHub = new SharedMemoryNotificationHub(options.pool);
     this.ingestEvents = new IngestEventsService({
       pool: options.pool,
       resolveEventQueue: () => this.resolveQueue('event') as never,
@@ -332,61 +335,96 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     const readAuth: RequestHandler[] = [baseRead, ...serverUsageGuards(this.options.pool)];
     const keyIssuerAuth: RequestHandler[] = [baseKeyIssuer, ...serverUsageGuards(this.options.pool, { write: true })];
 
-    // SSE is only an advisory wake-up. Clients must call GET /v1/changes
-    // from their last durably applied cursor after every notification/reconnect.
+    // SSE is an advisory wake-up multiplexed over one shared Postgres LISTEN
+    // connection. Clients must pull the durable feed from their own cursor.
     app.get('/v1/changes/stream', readAuth, this.asyncHandler(async (req, res) => {
       const teamId = this.requireTeamId(req, res);
       if (!teamId) return;
       const projectId = req.authContext?.projectId ?? null;
-      const client = await this.options.pool.connect();
+      const parsed = z.object({ after: z.string().regex(/^\\d{1,19}$/).optional() }).safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'ValidationError', issues: parsed.error.issues });
+        return;
+      }
+
       let closed = false;
+      let unsubscribe = () => {};
       let heartbeat: ReturnType<typeof setInterval> | null = null;
+      let authorizationCheck: ReturnType<typeof setInterval> | null = null;
+      let checkingAuthorization = false;
       let maxLifetime: ReturnType<typeof setTimeout> | null = null;
-      let onNotification: (message: { channel?: string; payload?: string }) => void = () => {};
       const cleanup = () => {
         if (closed) return;
         closed = true;
         if (heartbeat) clearInterval(heartbeat);
+        if (authorizationCheck) clearInterval(authorizationCheck);
         if (maxLifetime) clearTimeout(maxLifetime);
-        client.removeListener('notification', onNotification);
-        void client.query('UNLISTEN shared_memory_changes')
-          .catch(() => {})
-          .finally(() => client.release());
+        unsubscribe();
       };
-      onNotification = (message) => {
-        if (closed || message.channel !== 'shared_memory_changes' || !message.payload) return;
-        try {
-          const payload = JSON.parse(message.payload) as {
-            teamId?: unknown;
-            projectId?: unknown;
-            cursor?: unknown;
-          };
-          if (payload.teamId !== teamId) return;
-          if (projectId && payload.projectId !== projectId) return;
-          if (typeof payload.cursor !== 'string') return;
-          res.write('event: advance\\ndata: ' + JSON.stringify({ cursor: payload.cursor }) + '\\n\\n');
-        } catch {
-          // A malformed wake-up is ignored. Durable cursor pull remains authoritative.
-        }
-      };
-      try {
-        client.on('notification', onNotification);
-        await client.query('LISTEN shared_memory_changes');
-      } catch (error) {
-        client.removeListener('notification', onNotification);
-        client.release();
-        throw error;
+      res.on('close', cleanup);
+      unsubscribe = await this.notificationHub.subscribe((notice) => {
+        if (closed || notice.teamId !== teamId) return;
+        if (projectId && notice.projectId !== projectId) return;
+        res.write('event: advance\\ndata: ' + JSON.stringify({ cursor: notice.cursor }) + '\\n\\n');
+      });
+      if (closed) {
+        unsubscribe();
+        return;
       }
+
       res.status(200);
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
-      res.write(': connected\\n\\n');
-      res.on('close', cleanup);
+      res.write('event: ready\\ndata: ' + JSON.stringify({ after: parsed.data.after ?? '0' }) + '\\n\\n');
       heartbeat = setInterval(() => {
         if (!closed) res.write(': keepalive\\n\\n');
       }, 15_000);
+      if (req.authContext?.apiKeyId) {
+        authorizationCheck = setInterval(async () => {
+          if (closed || checkingAuthorization) return;
+          checkingAuthorization = true;
+          try {
+            const key = await this.options.pool.query(
+              `SELECT 1 FROM api_keys
+               WHERE id = $1 AND team_id = $2
+                 AND project_id IS NOT DISTINCT FROM $3
+                 AND revoked_at IS NULL
+                 AND scopes @> '["memories:read"]'::jsonb
+                 AND (expires_at IS NULL OR expires_at > now())`,
+              [req.authContext?.apiKeyId, teamId, projectId],
+            );
+            if (key.rows.length === 0) {
+              res.write('event: auth_revoked\\ndata: {}\\n\\n');
+              res.end();
+              return;
+            }
+            const strictRbac = process.env.CLAUDE_MEM_ENTERPRISE_RBAC === '1'
+              || process.env.CLAUDE_MEM_ENTERPRISE_RBAC === 'true';
+            if (strictRbac) {
+              const membership = await this.options.pool.query(
+                `SELECT 1
+                 FROM team_members tm
+                 INNER JOIN enterprise_users eu ON eu.id = tm.user_id AND eu.status = 'active'
+                 INNER JOIN project_members pm
+                   ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id AND pm.project_id = $3
+                 WHERE tm.team_id = $1 AND tm.user_id = $2`,
+                [teamId, req.authContext?.actorId, projectId],
+              );
+              if (membership.rows.length === 0) {
+                res.write('event: auth_revoked\\ndata: {}\\n\\n');
+                res.end();
+              }
+            }
+          } catch {
+            // Fail closed if authorization can no longer be revalidated.
+            res.end();
+          } finally {
+            checkingAuthorization = false;
+          }
+        }, 30_000);
+      }
       maxLifetime = setTimeout(() => {
         if (closed) return;
         res.write('event: reconnect\\ndata: {}\\n\\n');
@@ -490,6 +528,64 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       }
       return actorId;
     };
+
+    // Create another team inside this single enterprise. Only the bootstrap
+    // enterprise administrator may cross team boundaries to provision it.
+    // The new team/project owner membership and first project key are atomic.
+    app.post('/v1/teams', keyIssuerAuth, this.handleCreate(
+      z.object({
+        name: z.string().trim().min(1).max(120),
+        projectName: z.string().trim().min(1).max(120),
+      }),
+      async (req, res, body) => {
+        const actorId = await assertEnterpriseAdministrator(req, res);
+        if (!actorId) return;
+        const teamId = randomUUID();
+        const projectId = randomUUID();
+        const keyId = randomUUID();
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = ['memories:read', 'memories:write', 'admin:team'];
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          const state = await client.query<{ admin_user_id: string | null }>(
+            'SELECT admin_user_id FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+          );
+          if (state.rows[0]?.admin_user_id !== actorId) {
+            throw new AppError('Enterprise administrator privileges changed; reload and retry', 403, 'ENTERPRISE_ADMIN_REQUIRED');
+          }
+          await client.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [teamId, body.name]);
+          await client.query(
+            'INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, $3)',
+            [teamId, actorId, 'owner'],
+          );
+          await client.query(
+            'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
+            [projectId, teamId, body.projectName],
+          );
+          await client.query(
+            'INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, $4)',
+            [projectId, teamId, actorId, 'owner'],
+          );
+          await client.query(
+            'INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)',
+            [keyId, keyHash, keyPrefix, teamId, projectId, actorId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            'INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)',
+            [randomUUID(), teamId, projectId, actorId, req.authContext?.apiKeyId ?? null,
+              'enterprise.team.create', 'team', teamId, JSON.stringify({ projectId, projectName: body.projectName })],
+          );
+        });
+        res.status(201).json({
+          team: { id: teamId, name: body.name },
+          project: { id: projectId, teamId, name: body.projectName },
+          apiKey: rawKey,
+          scopes,
+          warning: 'The new team owner API key is shown once. Store it securely.',
+        });
+      },
+    ));
 
     // Suspend/restore enterprise identities. Suspension revokes every active
     // key in the same transaction; reactivation never resurrects credentials.
