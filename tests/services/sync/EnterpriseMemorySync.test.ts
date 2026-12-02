@@ -97,6 +97,13 @@ describe('EnterpriseMemorySync local outbox', () => {
     expect(database.prepare('SELECT COUNT(*) AS count FROM enterprise_memory_outbox').get()).toEqual({ count: 0 });
   });
 
+  it('refuses to reuse a cursor for a different enterprise server or project', () => {
+    const database = createDatabase();
+    installEnterpriseMemorySyncSchema(database, '/repo-a', 'project-1', 'https://one.example.com');
+    expect(() => installEnterpriseMemorySyncSchema(database, '/repo-a', 'project-2', 'https://one.example.com')).toThrow();
+    expect(() => installEnterpriseMemorySyncSchema(database, '/repo-a', 'project-1', 'https://two.example.com')).toThrow();
+  });
+
   it('derives stable opaque IDs and requires complete HTTPS configuration', () => {
     expect(deriveEnterpriseMemoryId('device-a', 42)).toBe(deriveEnterpriseMemoryId('device-a', 42));
     expect(deriveEnterpriseMemoryId('device-a', 42)).not.toBe(deriveEnterpriseMemoryId('device-b', 42));
