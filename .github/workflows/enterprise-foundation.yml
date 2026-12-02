@@ -8,6 +8,10 @@ on:
       - "src/server/routes/v1/ServerV1PostgresRoutes.ts"
       - "src/storage/postgres/**"
       - "tests/server/postgres-api-key-salted.test.ts"
+      - "tests/server/enterprise-*.test.ts"
+      - "tests/server/enterprise-bootstrap.test.ts"
+      - "tests/server/enterprise-rbac.test.ts"
+      - "docs/public/hosted-server.mdx"
       - "tests/storage/postgres/**"
       - "scripts/test-lanes.ts"
       - "docs/enterprise/**"
@@ -31,7 +35,7 @@ jobs:
       - run: bun run test:lanes:check
       - run: bun test tests/server/postgres-api-key-salted.test.ts tests/storage/postgres/teams-rbac.test.ts
 
-  postgres-change-feed:
+  postgres-enterprise-and-change-feed:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -55,4 +59,4 @@ jobs:
         with:
           bun-version: latest
       - run: bun install --frozen-lockfile
-      - run: bun test tests/storage/postgres/shared-memory-change-feed.test.ts
+      - run: bun test tests/server/enterprise-bootstrap.test.ts tests/server/enterprise-rbac.test.ts tests/storage/postgres/shared-memory-change-feed.test.ts
