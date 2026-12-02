@@ -78,10 +78,12 @@ async function authenticatePostgresRequest(
   // Windows-canary line) authenticate without a per-client custom config.
   const rawKey = parseBearerToken(authorization) || xApiKey || null;
 
+  const enterpriseRbac = process.env.CLAUDE_MEM_ENTERPRISE_RBAC === '1' || process.env.CLAUDE_MEM_ENTERPRISE_RBAC === 'true';
   const allowLocalDevBypass = options.allowLocalDevBypass
     ?? process.env.CLAUDE_MEM_ALLOW_LOCAL_DEV_BYPASS === '1';
   if (
     !rawKey
+    && !enterpriseRbac
     && authMode === 'local-dev'
     && allowLocalDevBypass
     && isLocalhost(req)
@@ -128,14 +130,40 @@ async function authenticatePostgresRequest(
     return;
   }
 
+  let teamRole: 'owner' | 'admin' | 'member' | 'viewer' | null = null;
+  if (enterpriseRbac) {
+    if (!verified.teamId) {
+      res.status(403).json({ error: 'Forbidden', message: 'Enterprise RBAC requires a team-bound API key' });
+      return;
+    }
+    const membership = await pool.query<{ role: string }>(
+      `SELECT tm.role
+       FROM team_members tm
+       INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+       WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'`,
+      [verified.teamId, verified.actorId],
+    );
+    const role = membership.rows[0]?.role;
+    if (role !== 'owner' && role !== 'admin' && role !== 'member' && role !== 'viewer') {
+      res.status(403).json({ error: 'Forbidden', message: 'API key actor is not an active member of this team' });
+      return;
+    }
+    teamRole = role;
+    if (options.requiredScopes?.includes('memories:write') && role === 'viewer') {
+      res.status(403).json({ error: 'Forbidden', message: 'Viewer membership is read-only' });
+      return;
+    }
+  }
+
   const ctx: AuthContext = {
-    userId: null,
+    userId: enterpriseRbac ? verified.actorId : null,
     organizationId: null,
     teamId: verified.teamId,
     projectId: verified.projectId,
     scopes: verified.scopes,
     apiKeyId: verified.apiKeyId,
     actorId: verified.actorId,
+    teamRole,
     mode: 'api-key',
   };
   req.authContext = ctx;
