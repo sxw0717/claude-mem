@@ -652,7 +652,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     } | null> => {
       const projectId = this.routeParam(req.params.projectId);
       const auth = req.authContext;
-      if (!projectId || !auth?.teamId || !auth.actorId || auth.projectId !== projectId) {
+      if (!projectId || !auth || !auth.teamId || !auth.actorId || auth.projectId !== projectId) {
         res.status(404).json({ error: 'NotFound', message: 'Project not found' });
         return null;
       }
