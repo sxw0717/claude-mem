@@ -463,6 +463,8 @@ CREATE OR REPLACE FUNCTION server_beta_emit_shared_memory_change()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $function$
+DECLARE
+  v_change_id BIGINT;
 BEGIN
   -- Sequence values are not commit-ordered. Serialize feed writers per team
   -- until transaction end so a lower cursor cannot commit after a higher one.
@@ -486,7 +488,9 @@ BEGIN
     VALUES (
       OLD.id, OLD.team_id, OLD.project_id, 'delete',
       jsonb_build_object('id', OLD.id, 'teamId', OLD.team_id, 'projectId', OLD.project_id, 'deletedAt', now())
-    );
+    )
+    RETURNING change_id INTO v_change_id;
+    PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', OLD.team_id, 'projectId', OLD.project_id, 'cursor', v_change_id)::text);
     RETURN OLD;
   END IF;
 
@@ -496,7 +500,9 @@ BEGIN
     VALUES (
       OLD.id, OLD.team_id, OLD.project_id, 'delete',
       jsonb_build_object('id', OLD.id, 'teamId', OLD.team_id, 'projectId', OLD.project_id, 'deletedAt', now())
-    );
+    )
+    RETURNING change_id INTO v_change_id;
+    PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', OLD.team_id, 'projectId', OLD.project_id, 'cursor', v_change_id)::text);
   END IF;
 
   INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
@@ -512,7 +518,9 @@ BEGIN
       'createdAt', NEW.created_at,
       'updatedAt', NEW.updated_at
     )
-  );
+  )
+  RETURNING change_id INTO v_change_id;
+  PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', NEW.team_id, 'projectId', NEW.project_id, 'cursor', v_change_id)::text);
   RETURN NEW;
 END;
 $function$;
