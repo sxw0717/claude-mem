@@ -39,6 +39,7 @@ function mockPool(
 function saltedRow(rawKey: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: 'key-salted-1',
+    actor_id: 'user-1',
     team_id: 'team-1',
     project_id: null,
     scopes: ['memories:read'],
@@ -52,6 +53,7 @@ function saltedRow(rawKey: string, overrides: Record<string, unknown> = {}): Rec
 function legacyRow(rawKey: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: 'key-legacy-1',
+    actor_id: 'user-1',
     team_id: 'team-1',
     project_id: null,
     scopes: ['memories:read'],
@@ -309,6 +311,100 @@ describe('postgres API key storage (#2541 salted scrypt)', () => {
       expect(unavailable.length).toBeGreaterThan(0);
       expect(unavailable.every(response => response.headers['Retry-After'] === '1')).toBe(true);
       expect(responses.every(response => response.status === 503 || response.status === 403)).toBe(true);
+    });
+  });
+
+
+  describe('enterprise membership authorization', () => {
+    async function authorize(input: {
+      role: string | null;
+      requiredScopes: string[];
+    }): Promise<{ status: number; nextCalled: boolean; context?: Request['authContext'] }> {
+      const rawKey = `cmem_enterprise-rbac-${input.role ?? 'missing'}-${input.requiredScopes.join('-')}-0123456789`;
+      const { pool } = mockPool([
+        { match: isPrefixLookup, rows: [saltedRow(rawKey, { actor_id: 'user-1', project_id: 'project-1' })] },
+        {
+          match: sql => /FROM team_members tm/.test(sql),
+          rows: input.role ? [{ team_role: input.role, project_role: input.role }] : [],
+        },
+      ]);
+      const previous = process.env.CLAUDE_MEM_ENTERPRISE_RBAC;
+      process.env.CLAUDE_MEM_ENTERPRISE_RBAC = '1';
+      let status = 200;
+      let nextCalled = false;
+      let context: Request['authContext'];
+      const req = {
+        path: '/v1/test',
+        authContext: undefined,
+        header: (name: string) => name.toLowerCase() === 'authorization' ? `Bearer ${rawKey}` : undefined,
+      } as unknown as Request;
+      const res = {
+        setHeader: () => res,
+        status: (code: number) => { status = code; return res; },
+        json: () => res,
+      } as unknown as Response;
+      try {
+        await requirePostgresServerAuth(pool, { requiredScopes: input.requiredScopes })(
+          req,
+          res,
+          () => { nextCalled = true; context = req.authContext; },
+        );
+      } finally {
+        if (previous === undefined) delete process.env.CLAUDE_MEM_ENTERPRISE_RBAC;
+        else process.env.CLAUDE_MEM_ENTERPRISE_RBAC = previous;
+      }
+      return { status, nextCalled, context };
+    }
+
+    it('requires an active team and project membership for enterprise keys', async () => {
+      const denied = await authorize({ role: null, requiredScopes: ['memories:read'] });
+      expect(denied.status).toBe(403);
+      expect(denied.nextCalled).toBe(false);
+
+      const allowed = await authorize({ role: 'member', requiredScopes: ['memories:read'] });
+      expect(allowed.status).toBe(200);
+      expect(allowed.nextCalled).toBe(true);
+      expect(allowed.context?.userId).toBe('user-1');
+      expect(allowed.context?.teamRole).toBe('member');
+      expect(allowed.context?.projectRole).toBe('member');
+    });
+
+    it('makes viewer membership read-only even when the key carries write scope', async () => {
+      const read = await authorize({ role: 'viewer', requiredScopes: ['memories:read'] });
+      expect(read.status).toBe(200);
+      expect(read.nextCalled).toBe(true);
+
+      const write = await authorize({ role: 'viewer', requiredScopes: ['memories:write'] });
+      expect(write.status).toBe(403);
+      expect(write.nextCalled).toBe(false);
+    });
+
+    it('rejects enterprise team-scoped keys without a project binding', async () => {
+      const rawKey = 'cmem_enterprise-team-only-0123456789';
+      const { pool } = mockPool([
+        { match: isPrefixLookup, rows: [saltedRow(rawKey, { actor_id: 'user-1', project_id: null })] },
+      ]);
+      const previous = process.env.CLAUDE_MEM_ENTERPRISE_RBAC;
+      process.env.CLAUDE_MEM_ENTERPRISE_RBAC = '1';
+      let status = 200;
+      try {
+        await requirePostgresServerAuth(pool, { requiredScopes: ['memories:read'] })(
+          {
+            path: '/v1/test',
+            header: (name: string) => name.toLowerCase() === 'authorization' ? `Bearer ${rawKey}` : undefined,
+          } as unknown as Request,
+          {
+            setHeader: () => undefined,
+            status: (code: number) => { status = code; return { json: () => undefined }; },
+            json: () => undefined,
+          } as unknown as Response,
+          () => { throw new Error('team-scoped key must not pass enterprise RBAC'); },
+        );
+      } finally {
+        if (previous === undefined) delete process.env.CLAUDE_MEM_ENTERPRISE_RBAC;
+        else process.env.CLAUDE_MEM_ENTERPRISE_RBAC = previous;
+      }
+      expect(status).toBe(403);
     });
   });
 
