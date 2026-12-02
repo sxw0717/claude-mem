@@ -148,11 +148,12 @@ describe('saved-memory change feed', () => {
     let notificationTimeout: ReturnType<typeof setTimeout> | null = null;
     let unsubscribe = () => {};
     try {
+      let resolveNotice!: (value: { teamId: string; projectId: string; cursor: string }) => void;
       const notice = new Promise<{ teamId: string; projectId: string; cursor: string }>(resolve => {
-        void hub.subscribe(resolve).then(stop => { unsubscribe = stop; });
+        resolveNotice = resolve;
       });
-      // Wait for LISTEN registration before committing the source mutation.
-      await new Promise(resolve => setTimeout(resolve, 50));
+      // subscribe() resolves only after LISTEN registration has completed.
+      unsubscribe = await hub.subscribe(resolveNotice);
       await pool.query(
         `INSERT INTO observations (id, team_id, project_id, kind, content)
          VALUES ('hub-memory', 'team-1', 'project-1', 'fact', 'wake the subscribers')`,
