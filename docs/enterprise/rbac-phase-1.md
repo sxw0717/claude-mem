@@ -70,7 +70,7 @@ Do not enable strict enterprise RBAC until the first owner has been bootstrapped
 
 1. SSO/OIDC identity binding and invitation/acceptance lifecycle.
 2. SSO/OIDC, MFA, SCIM, invitation acceptance, and browser-based recovery.
-3. Per-project role administration and project transfer/deletion workflows.
+3. Project ownership transfer and project deletion/archival workflows.
 4. Expand PostgreSQL integration tests to cover full member lifecycle, all cross-team/project route families, and migration from populated deployments; bootstrap concurrency, strict auth membership checks, and suspension/revocation now have focused tests.
 5. Saved-memory synchronization outbox/cursor protocol, realtime notifications, and reconnect recovery.
 6. Docker/hosted deployment documentation, backups, observability, and full CI validation.
