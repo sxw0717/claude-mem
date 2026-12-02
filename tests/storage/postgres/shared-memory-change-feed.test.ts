@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import pg from 'pg';
 import { bootstrapServerPostgresSchema } from '../../../src/storage/postgres/schema.js';
+import { PostgresObservationRepository } from '../../../src/storage/postgres/observations.js';
 import { createIsolatedSchema, dropSchema, poolForSchema } from '../../sdk/pg-isolation.js';
 
 const databaseUrl = process.env.CLAUDE_MEM_TEST_POSTGRES_URL;
@@ -58,6 +59,40 @@ describe('saved-memory change feed', () => {
     expect(changes.rows[0]?.cursor).toBe('1');
     expect(changes.rows[1]?.cursor).toBe('2');
     expect(changes.rows[2]?.cursor).toBe('3');
+  });
+
+  it('makes saved-memory imports idempotent and never silently overwrites conflicts', async () => {
+    const repo = new PostgresObservationRepository(pool);
+    const input = {
+      id: 'stable-local-memory',
+      projectId: 'project-1',
+      teamId: 'team-1',
+      kind: 'fact',
+      content: 'original saved memory',
+      metadata: { source: 'local-sqlite' },
+    };
+
+    const first = await repo.createSynced(input);
+    expect(first.outcome).toBe('created');
+
+    const replay = await repo.createSynced(input);
+    expect(replay.outcome).toBe('unchanged');
+
+    const conflict = await repo.createSynced({
+      ...input,
+      content: 'different content from a stale local copy',
+    });
+    expect(conflict.outcome).toBe('conflict');
+
+    const saved = await pool.query(
+      "SELECT content FROM observations WHERE id = 'stable-local-memory'",
+    );
+    expect(saved.rows[0]?.content).toBe('original saved memory');
+
+    const changes = await pool.query(
+      "SELECT operation FROM shared_memory_changes WHERE observation_id = 'stable-local-memory'",
+    );
+    expect(changes.rows.map(row => row.operation)).toEqual(['upsert']);
   });
 
   it('rolls back the change-feed row with the observation transaction', async () => {
