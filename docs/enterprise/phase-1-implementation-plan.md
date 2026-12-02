@@ -117,7 +117,7 @@ Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing auth
 ### P1.2 remaining before production sign-off
 
 - This is API-key identity, not SSO/OIDC. Email values are admin-provisioned labels and are not verified.
-- Invitation acceptance, MFA, SCIM, account recovery, and key rotation UX are not implemented. Enterprise-user suspension/reactivation now exists; reactivation requires newly-issued credentials.
+- Invitation acceptance, MFA, SCIM, account recovery, and self-service key-management UX are not implemented. Administrator-driven project key rotation and enterprise-user suspension/reactivation exist; reactivation requires newly-issued credentials.
 - Existing populated deployments need a reviewed claim/migration procedure; bootstrap intentionally refuses a database that already has teams.
 - Team-level role changes do not overwrite project-level roles; effective permissions require both team and project grants.
 - PostgreSQL integration tests now cover bootstrap concurrency, strict team/project membership enforcement, user suspension/key revocation, SSE scope filtering, and saved-memory change-feed semantics; they remain to be executed in CI.
@@ -125,7 +125,7 @@ Do not add a second PostgreSQL/Redis/MCP stack. First implement the missing auth
 
 ### Next package
 
-Proceed to P1.3 only after the P1.2 authorization tests are green: durable sync of finalized saved memory records, transactional server change feed, stable idempotency keys, tombstones, and cursor-based recovery. Do not enqueue or replay observer inference inputs.
+P1.2 now has an API-key-backed implementation and P1.3 has a server-side sync foundation. Keep both in Draft until CI is green, then connect the existing local CloudSync/SyncClient engine to the enterprise project-scoped endpoints. Do not create a second local flusher or enqueue/replay observer inference inputs.
 
 
 ### P1.3 saved-memory sync — server foundation implemented
