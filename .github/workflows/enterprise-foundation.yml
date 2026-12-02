@@ -18,6 +18,10 @@ on:
       - "docs/enterprise/**"
       - ".github/workflows/enterprise-foundation.yml"
 
+concurrency:
+  group: enterprise-foundation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
