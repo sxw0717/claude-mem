@@ -5,6 +5,21 @@ import { newId, queryOne, toEpoch, toJsonObject } from './utils.js';
 
 export type PostgresTeamRole = 'owner' | 'admin' | 'member' | 'viewer';
 
+const TEAM_ROLES = new Set<PostgresTeamRole>(['owner', 'admin', 'member', 'viewer']);
+
+/** Capabilities are intentionally conservative: viewers cannot write and members cannot administer membership. */
+export function canManagePostgresTeam(role: PostgresTeamRole): boolean {
+  return role === 'owner' || role === 'admin';
+}
+
+export function canWritePostgresTeam(role: PostgresTeamRole): boolean {
+  return role !== 'viewer';
+}
+
+export function isPostgresTeamRole(value: unknown): value is PostgresTeamRole {
+  return typeof value === 'string' && TEAM_ROLES.has(value as PostgresTeamRole);
+}
+
 export interface PostgresTeam {
   id: string;
   name: string;
@@ -62,6 +77,12 @@ export class PostgresTeamsRepository {
     role: PostgresTeamRole;
     metadata?: JsonObject;
   }): Promise<PostgresTeamMember> {
+    if (!input.teamId.trim() || !input.userId.trim()) {
+      throw new Error('teamId and userId are required');
+    }
+    if (!isPostgresTeamRole(input.role)) {
+      throw new Error('Invalid team role');
+    }
     const row = await queryOne<TeamMemberRow>(
       this.client,
       `
@@ -76,6 +97,59 @@ export class PostgresTeamsRepository {
       [input.teamId, input.userId, input.role, JSON.stringify(input.metadata ?? {})]
     );
     return mapTeamMemberRow(row!);
+  }
+
+  async getMember(teamId: string, userId: string): Promise<PostgresTeamMember | null> {
+    const row = await queryOne<TeamMemberRow>(
+      'SELECT * FROM team_members WHERE team_id = $1 AND user_id = $2',
+      [teamId, userId],
+    );
+    return row ? mapTeamMemberRow(row) : null;
+  }
+
+  async listMembers(teamId: string): Promise<PostgresTeamMember[]> {
+    const result = await this.client.query<TeamMemberRow>(
+      'SELECT * FROM team_members WHERE team_id = $1 ORDER BY created_at ASC, user_id ASC',
+      [teamId],
+    );
+    return result.rows.map(mapTeamMemberRow);
+  }
+
+  /**
+   * Change a non-owner member's role. Ownership transfer is deliberately a
+   * separate operation so an ordinary role update cannot accidentally leave
+   * a team without an owner.
+   */
+  async updateMemberRole(input: {
+    teamId: string;
+    userId: string;
+    role: Exclude<PostgresTeamRole, 'owner'>;
+  }): Promise<PostgresTeamMember | null> {
+    if (!isPostgresTeamRole(input.role) || input.role === 'owner') {
+      throw new Error('Ownership changes require the dedicated ownership-transfer flow');
+    }
+    const row = await queryOne<TeamMemberRow>(
+      `
+        UPDATE team_members
+        SET role = $3, updated_at = now()
+        WHERE team_id = $1 AND user_id = $2 AND role <> 'owner'
+        RETURNING *
+      `,
+      [input.teamId, input.userId, input.role],
+    );
+    return row ? mapTeamMemberRow(row) : null;
+  }
+
+  /**
+   * Remove a non-owner member. The last/any owner cannot be removed through
+   * this primitive; a future ownership-transfer operation must run first.
+   */
+  async removeMember(teamId: string, userId: string): Promise<boolean> {
+    const result = await this.client.query(
+      `DELETE FROM team_members WHERE team_id = $1 AND user_id = $2 AND role <> 'owner'`,
+      [teamId, userId],
+    );
+    return (result.rowCount ?? 0) > 0;
   }
 
   async getByIdForUser(input: {
