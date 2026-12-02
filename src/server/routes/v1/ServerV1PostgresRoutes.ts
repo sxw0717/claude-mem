@@ -1647,6 +1647,55 @@ export class ServerV1PostgresRoutes implements RouteHandler {
 
     // POST /v1/memories — direct/manual observation insertion (compat alias).
     // MUST NOT call generator and MUST NOT create outbox rows.
+    // Sync only finalized memories already saved by the local runtime. This
+    // path intentionally bypasses /v1/events and all generation queues.
+    app.post('/v1/projects/:projectId/memories/sync', writeAuth, this.handleCreate(
+      z.object({
+        records: z.array(z.object({
+          id: z.string().min(1).max(128),
+          kind: z.string().min(1).max(80),
+          content: z.string().min(1).max(200_000),
+          metadata: z.record(z.string(), z.unknown()).optional(),
+          createdAt: z.string().datetime().optional(),
+        })).min(1).max(100),
+      }),
+      async (req, res, body) => {
+        const teamId = this.requireTeamId(req, res);
+        if (!teamId) return;
+        const projectId = this.routeParam(req.params.projectId);
+        if (!projectId || !this.ensureProjectAllowed(req, res, projectId)) return;
+        const imported = await withPostgresTransaction(this.options.pool, async (client) => {
+          const repo = new PostgresObservationRepository(client);
+          const results: Array<{ id: string; outcome: 'created' | 'unchanged' | 'conflict' }> = [];
+          for (const record of body.records) {
+            const result = await repo.createSynced({
+              id: record.id,
+              projectId,
+              teamId,
+              kind: record.kind,
+              content: record.content,
+              metadata: record.metadata as Record<string, unknown> | undefined,
+              createdAt: record.createdAt ? new Date(record.createdAt) : undefined,
+            });
+            results.push({ id: record.id, outcome: result.outcome });
+          }
+          return results;
+        });
+        for (const item of imported) {
+          if (item.outcome === 'created') {
+            await this.auditWrite(req, 'memory.sync.import', item.id, projectId, { outcome: item.outcome });
+          }
+        }
+        res.status(200).json({
+          imported: imported.filter(item => item.outcome === 'created').length,
+          unchanged: imported.filter(item => item.outcome === 'unchanged').length,
+          conflicts: imported.filter(item => item.outcome === 'conflict').map(item => item.id),
+          results: imported,
+          inferenceQueued: false,
+        });
+      },
+    ));
+
     app.post('/v1/memories', writeAuth, this.handleCreate(
       z.object({
         projectId: z.string().min(1),
