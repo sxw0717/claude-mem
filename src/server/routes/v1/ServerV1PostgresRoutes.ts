@@ -34,6 +34,7 @@ import {
 import { requirePostgresServerAuth } from '../../middleware/postgres-auth.js';
 import { PostgresDataDeletionRepository } from '../../../storage/postgres/data-deletion.js';
 import { requestIdMiddleware } from '../../middleware/request-id.js';
+import { SharedMemoryNotificationHub } from '../../realtime/SharedMemoryNotificationHub.js';
 import type { ActiveServerQueueManager } from '../../runtime/ActiveServerQueueManager.js';
 import type { ServerQueueManager } from '../../runtime/types.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -176,8 +177,10 @@ function responseWaitSignal(res: Response): { signal: AbortSignal; dispose: () =
 export class ServerV1PostgresRoutes implements RouteHandler {
   private readonly ingestEvents: IngestEventsService;
   private readonly endSession: EndSessionService;
+  private readonly notificationHub: SharedMemoryNotificationHub;
 
   constructor(private readonly options: ServerV1PostgresRoutesOptions) {
+    this.notificationHub = new SharedMemoryNotificationHub(options.pool);
     this.ingestEvents = new IngestEventsService({
       pool: options.pool,
       resolveEventQueue: () => this.resolveQueue('event') as never,
@@ -332,87 +335,75 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     const readAuth: RequestHandler[] = [baseRead, ...serverUsageGuards(this.options.pool)];
     const keyIssuerAuth: RequestHandler[] = [baseKeyIssuer, ...serverUsageGuards(this.options.pool, { write: true })];
 
-    // SSE is only an advisory wake-up. Clients must call GET /v1/changes
-    // from their last durably applied cursor after every notification/reconnect.
+    // SSE is an advisory wake-up multiplexed over one shared Postgres LISTEN
+    // connection. Clients must pull the durable feed from their own cursor.
     app.get('/v1/changes/stream', readAuth, this.asyncHandler(async (req, res) => {
       const teamId = this.requireTeamId(req, res);
       if (!teamId) return;
       const projectId = req.authContext?.projectId ?? null;
-      const client = await this.options.pool.connect();
+      const parsed = z.object({ after: z.string().regex(/^\\d{1,19}$/).optional() }).safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'ValidationError', issues: parsed.error.issues });
+        return;
+      }
+
       let closed = false;
+      let unsubscribe = () => {};
       let heartbeat: ReturnType<typeof setInterval> | null = null;
       let authorizationCheck: ReturnType<typeof setInterval> | null = null;
       let checkingAuthorization = false;
       let maxLifetime: ReturnType<typeof setTimeout> | null = null;
-      let onNotification: (message: { channel?: string; payload?: string }) => void = () => {};
       const cleanup = () => {
         if (closed) return;
         closed = true;
         if (heartbeat) clearInterval(heartbeat);
         if (authorizationCheck) clearInterval(authorizationCheck);
         if (maxLifetime) clearTimeout(maxLifetime);
-        client.removeListener('notification', onNotification);
-        void client.query('UNLISTEN shared_memory_changes')
-          .catch(() => {})
-          .finally(() => client.release());
+        unsubscribe();
       };
-      onNotification = (message) => {
-        if (closed || message.channel !== 'shared_memory_changes' || !message.payload) return;
-        try {
-          const payload = JSON.parse(message.payload) as {
-            teamId?: unknown;
-            projectId?: unknown;
-            cursor?: unknown;
-          };
-          if (payload.teamId !== teamId) return;
-          if (projectId && payload.projectId !== projectId) return;
-          if (typeof payload.cursor !== 'string') return;
-          res.write('event: advance\ndata: ' + JSON.stringify({ cursor: payload.cursor }) + '\n\n');
-        } catch {
-          // A malformed wake-up is ignored. Durable cursor pull remains authoritative.
-        }
-      };
-      try {
-        client.on('notification', onNotification);
-        await client.query('LISTEN shared_memory_changes');
-      } catch (error) {
-        client.removeListener('notification', onNotification);
-        client.release();
-        throw error;
+      res.on('close', cleanup);
+      unsubscribe = await this.notificationHub.subscribe((notice) => {
+        if (closed || notice.teamId !== teamId) return;
+        if (projectId && notice.projectId !== projectId) return;
+        res.write('event: advance\\ndata: ' + JSON.stringify({ cursor: notice.cursor }) + '\\n\\n');
+      });
+      if (closed) {
+        unsubscribe();
+        return;
       }
+
       res.status(200);
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
-      res.write(': connected\n\n');
-      res.on('close', cleanup);
+      res.write('event: ready\\ndata: ' + JSON.stringify({ after: parsed.data.after ?? '0' }) + '\\n\\n');
       heartbeat = setInterval(() => {
-        if (!closed) res.write(': keepalive\n\n');
+        if (!closed) res.write(': keepalive\\n\\n');
       }, 15_000);
       if (req.authContext?.apiKeyId) {
         authorizationCheck = setInterval(async () => {
           if (closed || checkingAuthorization) return;
           checkingAuthorization = true;
           try {
-            const key = await client.query(
+            const key = await this.options.pool.query(
               `SELECT 1 FROM api_keys
                WHERE id = $1 AND team_id = $2
                  AND project_id IS NOT DISTINCT FROM $3
                  AND revoked_at IS NULL
-                 AND scopes @> '[\"memories:read\"]'::jsonb
+                 AND scopes @> '["memories:read"]'::jsonb
                  AND (expires_at IS NULL OR expires_at > now())`,
               [req.authContext?.apiKeyId, teamId, projectId],
             );
             if (key.rows.length === 0) {
-              res.write('event: auth_revoked\ndata: {}\n\n');
+              res.write('event: auth_revoked\\ndata: {}\\n\\n');
               res.end();
               return;
             }
             const strictRbac = process.env.CLAUDE_MEM_ENTERPRISE_RBAC === '1'
               || process.env.CLAUDE_MEM_ENTERPRISE_RBAC === 'true';
             if (strictRbac) {
-              const membership = await client.query(
+              const membership = await this.options.pool.query(
                 `SELECT 1
                  FROM team_members tm
                  INNER JOIN enterprise_users eu ON eu.id = tm.user_id AND eu.status = 'active'
@@ -422,7 +413,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
                 [teamId, req.authContext?.actorId, projectId],
               );
               if (membership.rows.length === 0) {
-                res.write('event: auth_revoked\ndata: {}\n\n');
+                res.write('event: auth_revoked\\ndata: {}\\n\\n');
                 res.end();
               }
             }
@@ -436,7 +427,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       }
       maxLifetime = setTimeout(() => {
         if (closed) return;
-        res.write('event: reconnect\ndata: {}\n\n');
+        res.write('event: reconnect\\ndata: {}\\n\\n');
         res.end();
       }, 5 * 60_000);
     }));
