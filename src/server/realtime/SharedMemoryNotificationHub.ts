@@ -162,6 +162,12 @@ export class SharedMemoryNotificationHub {
     const detach = this.detachListener;
     this.detachListener = null;
     detach?.();
-    if (client) client.release();
+    if (client) {
+      // LISTEN state belongs to the PostgreSQL session. Return it to the pool
+      // only after UNLISTEN so an ordinary borrower never inherits our channel.
+      void client.query('UNLISTEN shared_memory_changes')
+        .catch(() => {})
+        .finally(() => client.release());
+    }
   }
 }
