@@ -488,6 +488,64 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       return actorId;
     };
 
+    // Create another team inside this single enterprise. Only the bootstrap
+    // enterprise administrator may cross team boundaries to provision it.
+    // The new team/project owner membership and first project key are atomic.
+    app.post('/v1/teams', keyIssuerAuth, this.handleCreate(
+      z.object({
+        name: z.string().trim().min(1).max(120),
+        projectName: z.string().trim().min(1).max(120),
+      }),
+      async (req, res, body) => {
+        const actorId = await assertEnterpriseAdministrator(req, res);
+        if (!actorId) return;
+        const teamId = randomUUID();
+        const projectId = randomUUID();
+        const keyId = randomUUID();
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = ['memories:read', 'memories:write', 'admin:team'];
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          const state = await client.query<{ admin_user_id: string | null }>(
+            'SELECT admin_user_id FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+          );
+          if (state.rows[0]?.admin_user_id !== actorId) {
+            throw new AppError('Enterprise administrator privileges changed; reload and retry', 403, 'ENTERPRISE_ADMIN_REQUIRED');
+          }
+          await client.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [teamId, body.name]);
+          await client.query(
+            'INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, $3)',
+            [teamId, actorId, 'owner'],
+          );
+          await client.query(
+            'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
+            [projectId, teamId, body.projectName],
+          );
+          await client.query(
+            'INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, $4)',
+            [projectId, teamId, actorId, 'owner'],
+          );
+          await client.query(
+            'INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)',
+            [keyId, keyHash, keyPrefix, teamId, projectId, actorId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            'INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)',
+            [randomUUID(), teamId, projectId, actorId, req.authContext?.apiKeyId ?? null,
+              'enterprise.team.create', 'team', teamId, JSON.stringify({ projectId, projectName: body.projectName })],
+          );
+        });
+        res.status(201).json({
+          team: { id: teamId, name: body.name },
+          project: { id: projectId, teamId, name: body.projectName },
+          apiKey: rawKey,
+          scopes,
+          warning: 'The new team owner API key is shown once. Store it securely.',
+        });
+      },
+    ));
+
     // Suspend/restore enterprise identities. Suspension revokes every active
     // key in the same transaction; reactivation never resurrects credentials.
     // The bootstrap administrator is protected from self-lockout and must be
