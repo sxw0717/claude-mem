@@ -900,7 +900,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
              FROM team_members tm
              INNER JOIN enterprise_users eu ON eu.id = tm.user_id
              WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'
-             FOR UPDATE OF tm`,
+             FOR UPDATE OF tm, eu`,
             [access.teamId, body.targetUserId],
           );
           if (target.rows.length === 0) {
