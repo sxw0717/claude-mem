@@ -364,7 +364,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           if (payload.teamId !== teamId) return;
           if (projectId && payload.projectId !== projectId) return;
           if (typeof payload.cursor !== 'string') return;
-          res.write('event: advance\\ndata: ' + JSON.stringify({ cursor: payload.cursor }) + '\\n\\n');
+          res.write('event: advance\ndata: ' + JSON.stringify({ cursor: payload.cursor }) + '\n\n');
         } catch {
           // A malformed wake-up is ignored. Durable cursor pull remains authoritative.
         }
@@ -382,14 +382,14 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
-      res.write(': connected\\n\\n');
+      res.write(': connected\n\n');
       res.on('close', cleanup);
       heartbeat = setInterval(() => {
-        if (!closed) res.write(': keepalive\\n\\n');
+        if (!closed) res.write(': keepalive\n\n');
       }, 15_000);
       maxLifetime = setTimeout(() => {
         if (closed) return;
-        res.write('event: reconnect\\ndata: {}\\n\\n');
+        res.write('event: reconnect\ndata: {}\n\n');
         res.end();
       }, 5 * 60_000);
     }));
