@@ -325,6 +325,8 @@ export class EnterpriseMemorySync {
   private streamAbort: AbortController | null = null;
   private lastSuccessAt: number | null = null;
   private lastError: string | null = null;
+  private retryDelayMs = 15_000;
+  private nextRetryAt = 0;
 
   constructor(
     private readonly db: Database,
@@ -374,6 +376,7 @@ export class EnterpriseMemorySync {
       blocked: counts.blocked ?? 0,
       lastSuccessAt: this.lastSuccessAt,
       lastError: this.lastError,
+      retryInMs: Math.max(0, this.nextRetryAt - Date.now()),
     };
   }
 
@@ -390,15 +393,17 @@ export class EnterpriseMemorySync {
   }
 
   private async syncOnce(): Promise<void> {
-    if (!this.running || this.syncing) return;
+    if (!this.running || this.syncing || Date.now() < this.nextRetryAt) return;
     this.syncing = true;
     try {
       await this.pushPending();
       await this.pullChanges();
       this.lastSuccessAt = Date.now();
       this.lastError = null;
+      this.nextRetryAt = 0;
+      this.retryDelayMs = 15_000;
     } catch (error) {
-      this.lastError = error instanceof Error ? error.message : 'sync_failed';
+      this.recordFailure(error);
       logger.warn('DB', 'Enterprise memory sync pass failed', {
         projectId: this.config.projectId,
         error: this.lastError,
@@ -406,6 +411,12 @@ export class EnterpriseMemorySync {
     } finally {
       this.syncing = false;
     }
+  }
+
+  private recordFailure(error: unknown): void {
+    this.lastError = error instanceof Error ? error.message : 'sync_failed';
+    this.nextRetryAt = Date.now() + this.retryDelayMs;
+    this.retryDelayMs = Math.min(this.retryDelayMs * 2, 5 * 60_000);
   }
 
   private async pushPending(): Promise<void> {
@@ -523,7 +534,7 @@ export class EnterpriseMemorySync {
   }
 
   private async pullChanges(): Promise<void> {
-    if (!this.running || this.pulling) return;
+    if (!this.running || this.pulling || Date.now() < this.nextRetryAt) return;
     this.pulling = true;
     try {
       for (let page = 0; page < 10; page += 1) {
@@ -750,8 +761,8 @@ export class EnterpriseMemorySync {
           { headers: this.authHeaders('text/event-stream'), signal: controller.signal },
         );
         if (!response.ok || !response.body) {
-          this.lastError = 'enterprise_stream_http_' + response.status;
-          await new Promise(resolve => setTimeout(resolve, 5_000));
+          this.recordFailure(new Error('enterprise_stream_http_' + response.status));
+          await new Promise(resolve => setTimeout(resolve, this.retryDelayMs));
           continue;
         }
         const reader = response.body.getReader();
@@ -770,7 +781,11 @@ export class EnterpriseMemorySync {
             if (eventName === 'ready' || eventName === 'advance') {
               await this.pullChanges();
             } else if (eventName === 'auth_revoked') {
-              this.lastError = 'enterprise_stream_authorization_revoked';
+              this.recordFailure(new Error('enterprise_stream_authorization_revoked'));
+              controller.abort();
+              break;
+            } else if (eventName === 'reconnect') {
+              controller.abort();
               break;
             }
             boundary = buffer.indexOf('\n\n');
@@ -778,12 +793,12 @@ export class EnterpriseMemorySync {
         }
       } catch (error) {
         if (this.running && !controller.signal.aborted) {
-          this.lastError = error instanceof Error ? error.message : 'enterprise_stream_failed';
+          this.recordFailure(error);
         }
       } finally {
         if (this.streamAbort === controller) this.streamAbort = null;
       }
-      if (this.running) await new Promise(resolve => setTimeout(resolve, 5_000));
+      if (this.running) await new Promise(resolve => setTimeout(resolve, this.retryDelayMs));
     }
   }
 }
