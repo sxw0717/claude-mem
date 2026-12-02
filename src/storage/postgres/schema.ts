@@ -12,6 +12,8 @@ export const SERVER_POSTGRES_TABLES = [
   'server_beta_schema_migrations',
   'teams',
   'projects',
+  'enterprise_users',
+  'enterprise_bootstrap_state',
   'team_members',
   'api_keys',
   'audit_log',
@@ -273,10 +275,29 @@ CREATE TABLE IF NOT EXISTS projects (
   UNIQUE (id, team_id)
 );
 
+CREATE TABLE IF NOT EXISTS enterprise_users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Singleton row serializes first-admin bootstrap attempts across server replicas.
+CREATE TABLE IF NOT EXISTS enterprise_bootstrap_state (
+  singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton = TRUE),
+  completed_at TIMESTAMPTZ,
+  admin_user_id TEXT REFERENCES enterprise_users(id) ON DELETE SET NULL,
+  team_id TEXT REFERENCES teams(id) ON DELETE SET NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL
+);
+INSERT INTO enterprise_bootstrap_state (singleton) VALUES (TRUE) ON CONFLICT (singleton) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS team_members (
   team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-  user_id TEXT NOT NULL,
-  role TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES enterprise_users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
