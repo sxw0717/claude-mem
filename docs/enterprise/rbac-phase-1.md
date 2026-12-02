@@ -12,7 +12,7 @@ Status: initial API-key-backed enterprise identity and team/project authorizatio
 - Project provisioning API: `POST /v1/teams/:teamId/projects`, which creates a project, records the creator's project membership, and returns a project-bound key.
 - Atomic ownership transfer: `POST /v1/teams/:teamId/transfer-ownership` promotes an existing active team member, demotes the previous owner to admin, reconciles both users' project memberships, issues a new owner key for a selected project, and writes an audit event in one transaction.
 - Project member APIs: `POST /v1/projects/:projectId/members`, `PATCH /v1/projects/:projectId/members/:userId`, and `DELETE /v1/projects/:projectId/members/:userId` support adding existing team users to a project, changing project roles, and revoking that project's keys.
-- Member removal revokes that user's active keys for the team in the same transaction. Role changes update membership and active key scopes.
+- Member removal revokes that user's active keys for the team in the same transaction. Team role changes update team membership and key scopes without silently promoting project roles; effective write access requires non-viewer roles at both levels.
 - Generic shared-actor read-only key delegation (`POST /v1/keys`) is disabled in strict enterprise RBAC mode to avoid issuing unnamed credentials attributed to the issuer.
 - Membership, project creation, and bootstrap changes are audited.
 - Team owner cannot be demoted or removed by ordinary member operations. Only the owner can grant the team-admin role.
