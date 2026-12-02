@@ -418,12 +418,24 @@ export class ServerV1PostgresRoutes implements RouteHandler {
               [access.teamId, memberId, body.role],
             );
             if (membership.rows.length === 0) {
-              throw new AppError('User is already a member of this team', 409, 'MEMBER_ALREADY_EXISTS');
+              const existingMembership = await client.query(
+                'SELECT user_id FROM team_members WHERE team_id = $1 AND user_id = $2',
+                [access.teamId, memberId],
+              );
+              if (existingMembership.rows.length === 0) {
+                throw new AppError('Could not establish team membership', 409, 'MEMBERSHIP_CONFLICT');
+              }
             }
-            await client.query(
-              'INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, $4)',
+            const projectMembership = await client.query(
+              `INSERT INTO project_members (project_id, team_id, user_id, role)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (project_id, user_id) DO NOTHING
+               RETURNING user_id`,
               [body.projectId, access.teamId, memberId, body.role],
             );
+            if (projectMembership.rows.length === 0) {
+              throw new AppError('User already has membership in this project', 409, 'PROJECT_MEMBER_ALREADY_EXISTS');
+            }
             await client.query(
               `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
