@@ -58,7 +58,7 @@ The effective write decision requires both team and project roles to be non-view
 - The current identity factor is possession of an individually issued API key. `adminEmail` and member email are administrator-provisioned labels; this API does not verify email ownership.
 - SSO/OIDC, MFA, SCIM provisioning, invitation acceptance, password/session login for the PostgreSQL runtime, recovery, and key rotation UX are not implemented.
 - Project creation currently issues a project-bound key to the creator. To grant another existing team member access to that project, call the team member add endpoint again with that project's ID; a separate key is returned.
-- Team-level role changes apply to all of that user's project memberships; the project member API can then set individual project roles.
+- Team-level role changes do not overwrite project-level roles. Effective permissions are the intersection of team and project roles.
 - Existing databases with teams should not use first-admin bootstrap; it intentionally refuses a non-empty team database. A secure migration/claim procedure for existing deployments remains necessary.
 - This does not create cross-enterprise multi-tenancy. One database/deployment is one enterprise boundary.
 
