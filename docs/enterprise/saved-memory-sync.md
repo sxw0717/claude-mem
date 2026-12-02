@@ -42,6 +42,7 @@ Body:
 - Results are `created`, `unchanged`, or `conflict`.
 - Conflicts do not overwrite the canonical row. A caller must retain the local copy and resolve it explicitly.
 - The route does not enqueue inference or generation jobs. The response includes `inferenceQueued: false`.
+- New imports are embedded best-effort for semantic recall; an embedding failure does not roll back the saved memory and can be recovered by the existing embedding backfill.
 
 ### Pull saved-memory changes
 
