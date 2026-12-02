@@ -62,6 +62,9 @@ describe.skipIf(!databaseUrl)('strict enterprise Postgres RBAC', () => {
       (req, res) => res.json({ userId: req.authContext?.userId, teamRole: req.authContext?.teamRole, projectRole: req.authContext?.projectRole }));
     app.post('/write', requirePostgresServerAuth(pool, { authMode: 'api-key', requiredScopes: ['memories:write'] }),
       (_req, res) => res.status(204).send());
+    app.get('/local-dev', requirePostgresServerAuth(pool, {
+      authMode: 'local-dev', allowLocalDevBypass: true, localDevTeamId: teamId,
+    }), (_req, res) => res.json({ bypassed: true }));
     server = http.createServer(app);
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
@@ -94,6 +97,18 @@ describe.skipIf(!databaseUrl)('strict enterprise Postgres RBAC', () => {
     await pool.query("UPDATE project_members SET role = 'viewer' WHERE project_id = $1 AND user_id = $2", [projectId, userId]);
     const response = await request('/write', 'POST');
     expect(response.status).toBe(403);
+  });
+
+
+  it('rejects writes when the team role is viewer even if the project role is member', async () => {
+    await pool.query("UPDATE team_members SET role = 'viewer' WHERE team_id = $1 AND user_id = $2", [teamId, userId]);
+    const response = await request('/write', 'POST');
+    expect(response.status).toBe(403);
+  });
+
+  it('does not allow loopback local-dev bypass in strict enterprise mode', async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/local-dev`);
+    expect(response.status).toBe(401);
   });
 
   it('rejects a key whose actor is no longer a team member', async () => {
