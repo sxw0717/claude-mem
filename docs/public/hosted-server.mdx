@@ -6,12 +6,12 @@ description: "Remote authenticated MCP recall, usage metering + quotas, and data
 # Hosted Server (Beta)
 
 <Warning>
-**This is early and moving fast.** The hosted server's capture, recall, metering,
-and deletion paths described below are real and tested, but the **UX and developer
-experience around them are still being built** — there's no polished dashboard,
-onboarding flow, or self-serve signup yet. Expect the *plumbing* to be solid and
-the *paving* to be unfinished. Routes, env var names, and the first-key bootstrap
-flow may shift as we wire up the dashboard. Pin a version if you're integrating.
+**This is a self-hosted beta.** The hosted server's capture, recall, metering,
+delete, enterprise bootstrap, RBAC, and saved-observation sync APIs are implemented,
+but there is still no polished administration dashboard, SSO/MFA, invitation
+acceptance, or self-serve signup. The bootstrap and member/project APIs are
+administrator-operated. Routes and environment variables may evolve; pin a version
+if you're integrating.
 </Warning>
 
 The hosted server is the cloud side of claude-mem: a Postgres-backed HTTP service
@@ -156,6 +156,24 @@ not email verification. SSO/OIDC, MFA, SCIM, and browser-session login for the
 Postgres runtime are not part of this API-key-backed phase. Remove the bootstrap
 token from the server environment after the first successful bootstrap.
 </Note>
+
+## Local Worker saved-memory sync
+
+A local Worker can synchronize one explicitly selected local project with one
+enterprise Postgres project. Configure these variables in the Worker process:
+
+- CLAUDE_MEM_ENTERPRISE_SYNC_URL — HTTPS server origin (HTTP is allowed only for localhost development).
+- CLAUDE_MEM_ENTERPRISE_SYNC_API_KEY — project-bound API key with memories:read and memories:write.
+- CLAUDE_MEM_ENTERPRISE_SYNC_PROJECT_ID — remote project ID bound to that key.
+- CLAUDE_MEM_ENTERPRISE_SYNC_LOCAL_PROJECT — exact local project path allowed to sync.
+
+The Worker uses a separate durable SQLite outbox, pushes finalized saved observations,
+pulls the server cursor feed, and listens for SSE wake-up notifications with a
+15-second polling fallback. Imported memories are indexed locally; shared deletes
+propagate as tombstones. Observer inputs and unfinished model inference are never
+queued or replayed. The v1 client syncs observations only, not session summaries
+or user prompts. See [Saved-memory sync](../enterprise/saved-memory-sync.md) for
+delivery semantics, conflict handling, and the local status endpoint.
 
 ## Paid-readiness: rate limiting, quotas, metering
 
