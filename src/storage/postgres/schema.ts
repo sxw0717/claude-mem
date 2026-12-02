@@ -296,7 +296,7 @@ INSERT INTO enterprise_bootstrap_state (singleton) VALUES (TRUE) ON CONFLICT (si
 
 CREATE TABLE IF NOT EXISTS team_members (
   team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-  user_id TEXT NOT NULL REFERENCES enterprise_users(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
