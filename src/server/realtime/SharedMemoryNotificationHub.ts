@@ -17,6 +17,7 @@ export interface SharedMemoryChangeNotice {
  */
 export class SharedMemoryNotificationHub {
   private listener: PoolClient | null = null;
+  private detachListener: (() => void) | null = null;
   private connecting: Promise<void> | null = null;
   private readonly subscribers = new Set<(notice: SharedMemoryChangeNotice) => void>();
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -59,15 +60,19 @@ export class SharedMemoryNotificationHub {
   private async connectListener(): Promise<void> {
     let client: PoolClient | null = null;
     let released = false;
+    let detach = () => {};
     const release = (destroy = false) => {
       if (!client || released) return;
       released = true;
+      detach();
       client.release(destroy);
     };
+
     try {
       client = await this.pool.connect();
       this.listener = client;
-      client.on('notification', (message) => {
+
+      const onNotification = (message: { channel?: string; payload?: string }) => {
         if (message.channel !== 'shared_memory_changes' || !message.payload) return;
         let parsed: unknown;
         try {
@@ -93,14 +98,28 @@ export class SharedMemoryNotificationHub {
               error instanceof Error ? error : new Error(String(error)));
           }
         }
-      });
-      client.on('error', (error: Error) => this.dropListener(client!, error, release));
-      client.on('end', () => this.dropListener(client!, new Error('Postgres LISTEN connection ended'), release));
+      };
+      const onError = (error: Error) => this.dropListener(client!, error, release, detach);
+      const onEnd = () => this.dropListener(
+        client!, new Error('Postgres LISTEN connection ended'), release, detach,
+      );
+
+      client.on('notification', onNotification);
+      client.on('error', onError);
+      client.on('end', onEnd);
+      detach = () => {
+        client?.removeListener('notification', onNotification);
+        client?.removeListener('error', onError);
+        client?.removeListener('end', onEnd);
+      };
+      this.detachListener = detach;
+
       await client.query('LISTEN shared_memory_changes');
       this.retryDelayMs = 1_000;
       if (this.closed || this.subscribers.size === 0) this.stopListening();
     } catch (error) {
       if (client && this.listener === client) this.listener = null;
+      if (this.detachListener === detach) this.detachListener = null;
       release(true);
       const err = error instanceof Error ? error : new Error(String(error));
       logger.warn('HTTP', 'could not start shared-memory Postgres listener', {}, err);
@@ -108,9 +127,15 @@ export class SharedMemoryNotificationHub {
     }
   }
 
-  private dropListener(client: PoolClient, error: Error, release: (destroy?: boolean) => void): void {
+  private dropListener(
+    client: PoolClient,
+    error: Error,
+    release: (destroy?: boolean) => void,
+    detach: () => void,
+  ): void {
     if (this.listener !== client) return;
     this.listener = null;
+    if (this.detachListener === detach) this.detachListener = null;
     release(true);
     logger.warn('HTTP', 'shared-memory Postgres listener disconnected', {}, error);
     this.scheduleReconnect();
@@ -134,6 +159,9 @@ export class SharedMemoryNotificationHub {
     }
     const client = this.listener;
     this.listener = null;
+    const detach = this.detachListener;
+    this.detachListener = null;
+    detach?.();
     if (client) client.release();
   }
 }
