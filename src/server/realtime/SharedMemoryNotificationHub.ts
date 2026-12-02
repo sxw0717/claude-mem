@@ -165,9 +165,10 @@ export class SharedMemoryNotificationHub {
     if (client) {
       // LISTEN state belongs to the PostgreSQL session. Return it to the pool
       // only after UNLISTEN so an ordinary borrower never inherits our channel.
-      void client.query('UNLISTEN shared_memory_changes')
-        .catch(() => {})
-        .finally(() => client.release());
+      void client.query('UNLISTEN shared_memory_changes').then(
+        () => client.release(),
+        () => client.release(true),
+      );
     }
   }
 }
