@@ -95,6 +95,46 @@ describe('saved-memory change feed', () => {
     expect(changes.rows.map(row => row.operation)).toEqual(['upsert']);
   });
 
+  it('delivers only a scope-and-cursor wake-up after the memory transaction commits', async () => {
+    const listener = await pool.connect();
+    const writer = await pool.connect();
+    let delivered = false;
+    let resolveNotification: ((value: { teamId: string; projectId: string; cursor: string }) => void) | null = null;
+    const notification = new Promise<{ teamId: string; projectId: string; cursor: string }>(resolve => {
+      resolveNotification = resolve;
+    });
+    const onNotification = (message: { channel?: string; payload?: string }) => {
+      if (message.channel === 'shared_memory_changes' && message.payload) {
+        delivered = true;
+        resolveNotification?.(JSON.parse(message.payload));
+      }
+    };
+    try {
+      listener.on('notification', onNotification);
+      await listener.query('LISTEN shared_memory_changes');
+      await writer.query('BEGIN');
+      await writer.query(
+        `INSERT INTO observations (id, team_id, project_id, kind, content)
+         VALUES ('notify-memory', 'team-1', 'project-1', 'fact', 'committed later')`,
+      );
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(delivered).toBe(false);
+
+      await writer.query('COMMIT');
+      const payload = await Promise.race([
+        notification,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('notification timeout')), 1_000)),
+      ]);
+      expect(payload).toEqual({ teamId: 'team-1', projectId: 'project-1', cursor: '1' });
+    } finally {
+      listener.removeListener('notification', onNotification);
+      await writer.query('ROLLBACK').catch(() => {});
+      await listener.query('UNLISTEN shared_memory_changes').catch(() => {});
+      listener.release();
+      writer.release();
+    }
+  });
+
   it('rolls back the change-feed row with the observation transaction', async () => {
     await pool.query('BEGIN');
     await pool.query(
