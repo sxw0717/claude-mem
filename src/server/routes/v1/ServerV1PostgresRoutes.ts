@@ -645,6 +645,88 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       return actorId;
     };
 
+    // A bootstrap enterprise administrator can explicitly claim additional
+    // legacy teams/projects one at a time. Each claim adds membership and issues
+    // a separate project-bound key; no team-wide key or implicit cross-project
+    // memory access is created.
+    app.post('/v1/enterprise/teams/:teamId/projects/:projectId/claim', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const actorId = await assertEnterpriseAdministrator(req, res);
+      if (!actorId) return;
+      const teamId = this.routeParam(req.params.teamId);
+      const projectId = this.routeParam(req.params.projectId);
+      if (!teamId || !projectId) {
+        res.status(400).json({ error: 'ValidationError', message: 'teamId and projectId are required' });
+        return;
+      }
+
+      const user = await this.options.pool.query<{ email: string; status: string }>(
+        'SELECT email, status FROM enterprise_users WHERE id = $1',
+        [actorId],
+      );
+      if (user.rows[0]?.status !== 'active') {
+        res.status(403).json({ error: 'Forbidden', message: 'An active enterprise administrator identity is required' });
+        return;
+      }
+
+      const rawKey = 'cm_' + randomBytes(32).toString('hex');
+      const keyHash = await hashApiKeyAsync(rawKey);
+      const keyPrefix = apiKeyPrefix(rawKey);
+      const keyId = randomUUID();
+      try {
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          const team = await client.query('SELECT id FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+          if (team.rows.length === 0) {
+            throw new AppError('The selected existing team was not found', 404, 'TEAM_NOT_FOUND');
+          }
+          const project = await client.query(
+            'SELECT id FROM projects WHERE id = $1 AND team_id = $2 FOR UPDATE',
+            [projectId, teamId],
+          );
+          if (project.rows.length === 0) {
+            throw new AppError('The selected project does not belong to the selected team', 404, 'PROJECT_NOT_FOUND');
+          }
+
+          await client.query(
+            `INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, 'owner')
+             ON CONFLICT (team_id, user_id) DO UPDATE SET role = 'owner', updated_at = now()`,
+            [teamId, actorId],
+          );
+          await client.query(
+            `INSERT INTO project_members (project_id, team_id, user_id, role)
+             VALUES ($1, $2, $3, 'owner')
+             ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'owner', updated_at = now()`,
+            [projectId, teamId, actorId],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [keyId, keyHash, keyPrefix, teamId, projectId, actorId,
+              JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, $5, 'enterprise.team.claim', 'enterprise_team', $6, $7::jsonb)`,
+            [randomUUID(), teamId, projectId, actorId, req.authContext?.apiKeyId ?? null, teamId,
+              JSON.stringify({ projectId, adminEmail: user.rows[0]!.email, additionalClaim: true })],
+          );
+        });
+      } catch (error) {
+        if (error instanceof AppError) {
+          res.status(error.statusCode).json({ error: error.code, message: error.message });
+          return;
+        }
+        throw error;
+      }
+
+      res.status(201).json({
+        team: { id: teamId },
+        project: { id: projectId },
+        apiKey: rawKey,
+        scopes: ['memories:read', 'memories:write', 'admin:team'],
+        warning: 'The project-bound API key is shown once. Store it securely; access remains limited to this project.',
+      });
+    }));
+
     // Create another team inside this single enterprise. Only the bootstrap
     // enterprise administrator may cross team boundaries to provision it.
     // The new team/project owner membership and first project key are atomic.
