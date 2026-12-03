@@ -37,7 +37,7 @@ curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/bootstrap" \
   }'
 ```
 
-4. Save the returned API key securely; it is returned only once. Continue with the shared strict-mode steps below.
+4. Save the returned API key securely; it is returned only once. Remove `CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN` from the Compose `.env` file and restart the stack; normal operation does not need the bootstrap token.
 
 
 ### Existing populated team database
@@ -58,7 +58,7 @@ curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/enterprise/claim" \
 
 The claim operation requires the selected project to belong to the selected team. It creates one new enterprise administrator and owner membership for that team/project, records the claim in the audit log, marks the singleton bootstrap state complete, and returns a new project-bound key once. It refuses a completed bootstrap/claim or a database that already contains enterprise users. It does not automatically convert legacy team members or old API keys into verified people; they are rejected by strict RBAC until an administrator provisions each person and issues new project-bound credentials. Other existing projects remain inaccessible to the new owner until they are explicitly added as project memberships.
 
-5. After either bootstrap path, store the returned key securely, then enable `CLAUDE_MEM_ENTERPRISE_RBAC=1` on every server process and restart. In this mode, project-bound keys with active team and project membership are mandatory. Existing team-scoped service keys and keys whose `actor_id` is not an enterprise user will be rejected.
+5. After either bootstrap path and removal of the one-time token, enable `CLAUDE_MEM_ENTERPRISE_RBAC=1` on every server process and restart. In this mode, project-bound keys with active team and project membership are mandatory. Existing team-scoped service keys and keys whose `actor_id` is not an enterprise user will be rejected.
 6. Use `POST /v1/teams` as the bootstrap enterprise administrator to create additional teams, each with an initial project and owner key.
 7. Use `POST /v1/teams/:teamId/members` with `email`, `displayName`, `projectId`, and optional `role` to provision a member. Deliver the returned project-bound key to that person through a secure channel.
 
