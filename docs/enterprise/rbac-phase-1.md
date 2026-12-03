@@ -61,8 +61,7 @@ The claim operation requires the selected project to belong to the selected team
 To bring additional legacy projects or teams into the same enterprise, use the first administrator's project-bound key to claim each one:
 
 ```sh
-curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/enterprise/teams/EXISTING_TEAM_ID/projects/EXISTING_PROJECT_ID/claim" \\
-  -H "Authorization: Bearer $ENTERPRISE_ADMIN_API_KEY"
+curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/enterprise/teams/EXISTING_TEAM_ID/projects/EXISTING_PROJECT_ID/claim" -H "Authorization: Bearer $ENTERPRISE_ADMIN_API_KEY"
 ```
 
 This endpoint is limited to the bootstrap enterprise administrator. It adds that administrator as owner of the selected team/project and returns a separate project-bound API key. Repeat it for each existing team/project that must be administered. It does not grant cross-project memory access to a single key; use each returned key only for its bound project.
