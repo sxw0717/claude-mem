@@ -58,6 +58,15 @@ curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/enterprise/claim" \
 
 The claim operation requires the selected project to belong to the selected team. It creates one new enterprise administrator and owner membership for that team/project, records the claim in the audit log, marks the singleton bootstrap state complete, and returns a new project-bound key once. It refuses a completed bootstrap/claim or a database that already contains enterprise users. It does not automatically convert legacy team members or old API keys into verified people; they are rejected by strict RBAC until an administrator provisions each person and issues new project-bound credentials. Other existing projects remain inaccessible to the new owner until they are explicitly added as project memberships.
 
+To bring additional legacy projects or teams into the same enterprise, use the first administrator's project-bound key to claim each one:
+
+```sh
+curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/enterprise/teams/EXISTING_TEAM_ID/projects/EXISTING_PROJECT_ID/claim" \\
+  -H "Authorization: Bearer $ENTERPRISE_ADMIN_API_KEY"
+```
+
+This endpoint is limited to the bootstrap enterprise administrator. It adds that administrator as owner of the selected team/project and returns a separate project-bound API key. Repeat it for each existing team/project that must be administered. It does not grant cross-project memory access to a single key; use each returned key only for its bound project.
+
 5. After either bootstrap path and removal of the one-time token, enable `CLAUDE_MEM_ENTERPRISE_RBAC=1` on every server process and restart. In this mode, project-bound keys with active team and project membership are mandatory. Existing team-scoped service keys and keys whose `actor_id` is not an enterprise user will be rejected.
 6. Use `POST /v1/teams` as the bootstrap enterprise administrator to create additional teams, each with an initial project and owner key.
 7. Use `POST /v1/teams/:teamId/members` with `email`, `displayName`, `projectId`, and optional `role` to provision a member. Deliver the returned project-bound key to that person through a secure channel.
