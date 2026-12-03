@@ -440,7 +440,8 @@ the dump with `psql -U "$POSTGRES_USER" -d postgres -f claude-mem-backup.sql`.
 
 The Postgres server can be configured as a single-enterprise memory service with
 multiple teams and projects. The current API-key identity model supports
-one-time first-admin bootstrap, claiming one existing team/project, member
+one-time first-admin bootstrap, claiming an existing team/project and extending
+that administrator's claim to additional legacy teams/projects, member
 provisioning, project-bound credentials, role checks, audit events, saved-memory
 sync, durable cursor pull and SSE wake-ups.
 
@@ -456,7 +457,8 @@ Set these values in the Compose `.env` file:
 
 - `CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN`: cryptographically random secret of
   at least 32 characters, used once for `POST /v1/bootstrap` or
-  `POST /v1/enterprise/claim`. Do not commit or log it.
+  `POST /v1/enterprise/claim`. Remove it from `.env` after initial setup; do
+  not commit or log it.
 - `CLAUDE_MEM_ENTERPRISE_RBAC=true`: enable strict project-bound key and active
   team/project membership checks after the first owner is provisioned.
 - `CLAUDE_MEM_ENTERPRISE_SYNC_URL`: enterprise server origin for the local
@@ -470,7 +472,7 @@ Set these values in the Compose `.env` file:
 The server receives the RBAC flag and bootstrap token; the Worker receives the
 four sync settings. All are optional so an existing local-only Compose stack
 continues to run unchanged. See `docs/enterprise/rbac-phase-1.md` for the
-first-admin and existing-team claim sequence, and
+first-admin, existing-team claim and additional-team claim sequence, and
 `docs/enterprise/saved-memory-sync.md` for the cursor and record contracts.
 
 ## What's solid vs. what's coming
