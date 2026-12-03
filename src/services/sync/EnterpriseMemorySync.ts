@@ -169,16 +169,17 @@ export function deriveEnterpriseMemoryId(deviceId: string, localId: number): str
 export function isSelfOriginatedEnterpriseMemory(
   deviceId: string,
   remoteId: string,
-  originDeviceId: string,
-  originLocalId: string,
+  acknowledgedRemoteId: string | null,
+  acknowledgedLocalId: number | null,
 ): boolean {
-  if (!deviceId || originDeviceId !== deviceId || !/^[1-9][0-9]*$/.test(originLocalId)) {
+  // Only the local acknowledgement table is authoritative here. Origin
+  // metadata is supplied by other writers and must never prove ownership.
+  if (!deviceId || !acknowledgedRemoteId || acknowledgedRemoteId !== remoteId
+    || acknowledgedLocalId === null || !Number.isSafeInteger(acknowledgedLocalId)
+    || acknowledgedLocalId <= 0) {
     return false;
   }
-  const localId = Number(originLocalId);
-  return Number.isSafeInteger(localId)
-    && String(localId) === originLocalId
-    && remoteId === deriveEnterpriseMemoryId(deviceId, localId);
+  return remoteId === deriveEnterpriseMemoryId(deviceId, acknowledgedLocalId);
 }
 
 /**
@@ -419,7 +420,7 @@ export class EnterpriseMemorySync {
     this.syncing = true;
     try {
       await this.pushPending();
-      await this.pullChanges();
+      await this.pullChanges(true);
       this.lastSuccessAt = Date.now();
       this.lastError = null;
       this.nextRetryAt = 0;
@@ -555,8 +556,8 @@ export class EnterpriseMemorySync {
     })();
   }
 
-  private async pullChanges(): Promise<void> {
-    if (!this.running || this.pulling || Date.now() < this.nextRetryAt) return;
+  private async pullChanges(insideSyncPass = false): Promise<void> {
+    if (!this.running || this.pulling || (!insideSyncPass && this.syncing) || Date.now() < this.nextRetryAt) return;
     this.pulling = true;
     try {
       for (let page = 0; page < 10; page += 1) {
@@ -604,14 +605,21 @@ export class EnterpriseMemorySync {
         const record = jsonObject(change.record);
         const remoteId = stringValue(record.id, change.observationId);
         const metadata = jsonObject(record.metadata);
-        const syncMetadata = jsonObject(metadata.enterpriseSync);
-        const originDeviceId = stringValue(syncMetadata.originDeviceId);
-        const originLocalId = stringValue(syncMetadata.originLocalId);
+        // This local acknowledgement is the proof that this device owns
+        // the native row. Server record metadata is caller-controlled.
+        const acknowledged = this.db.prepare(
+          'SELECT local_id, remote_id FROM enterprise_memory_sync_ack WHERE remote_id = ?',
+        ).get(remoteId) as { local_id: number; remote_id: string } | undefined;
+        const selfOriginated = isSelfOriginatedEnterpriseMemory(
+          this.deviceId,
+          remoteId,
+          acknowledged?.remote_id ?? null,
+          acknowledged?.local_id ?? null,
+        );
 
         if (change.operation === 'delete') {
-          if (isSelfOriginatedEnterpriseMemory(this.deviceId, remoteId, originDeviceId, originLocalId)) {
-            const localId = Number(originLocalId);
-            if (Number.isSafeInteger(localId) && localId > 0) {
+          if (selfOriginated) {
+            const localId = acknowledged!.local_id;
               const deleted = this.db.prepare(
                 'DELETE FROM observations WHERE id = ? AND project = ? AND origin_device_id IS NULL',
               ).run(localId, localProject);
@@ -637,7 +645,7 @@ export class EnterpriseMemorySync {
           continue;
         }
 
-        if (isSelfOriginatedEnterpriseMemory(this.deviceId, remoteId, originDeviceId, originLocalId)) continue;
+        if (selfOriginated) continue;
         if (!memorySessionId) continue;
 
         const localMemory = jsonObject(metadata.localMemory);
