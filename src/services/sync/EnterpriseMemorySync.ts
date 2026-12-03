@@ -620,14 +620,13 @@ export class EnterpriseMemorySync {
         if (change.operation === 'delete') {
           if (selfOriginated) {
             const localId = acknowledged!.local_id;
-              const deleted = this.db.prepare(
-                'DELETE FROM observations WHERE id = ? AND project = ? AND origin_device_id IS NULL',
-              ).run(localId, localProject);
-              if (deleted.changes > 0) chromaDeletes.push(localId);
-              this.db.prepare('DELETE FROM enterprise_memory_sync_ack WHERE local_id = ?').run(localId);
-              this.db.prepare('DELETE FROM enterprise_memory_outbox WHERE local_id = ?').run(localId);
-              changedProjects.add(localProject);
-            }
+            const deleted = this.db.prepare(
+              'DELETE FROM observations WHERE id = ? AND project = ? AND origin_device_id IS NULL',
+            ).run(localId, localProject);
+            if (deleted.changes > 0) chromaDeletes.push(localId);
+            this.db.prepare('DELETE FROM enterprise_memory_sync_ack WHERE local_id = ?').run(localId);
+            this.db.prepare('DELETE FROM enterprise_memory_outbox WHERE local_id = ?').run(localId);
+            changedProjects.add(localProject);
           } else {
             const enterpriseOrigin = 'enterprise:' + change.teamId;
             const existing = this.db.prepare(
