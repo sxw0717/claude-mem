@@ -42,7 +42,6 @@ jobs:
       - run: bun run test:lanes:check
       - run: bun test tests/server/postgres-api-key-salted.test.ts
       - run: bun test tests/storage/postgres/teams-rbac.test.ts
-      - run: bun test tests/storage/postgres/usage-scope.test.ts
       - run: bun test tests/services/sync/EnterpriseMemorySync.test.ts
 
   postgres-enterprise-and-change-feed:
@@ -73,3 +72,4 @@ jobs:
       - run: bun test tests/server/enterprise-rbac.test.ts
       - run: bun test tests/server/enterprise-sse.test.ts
       - run: bun test tests/storage/postgres/shared-memory-change-feed.test.ts
+      - run: bun test tests/storage/postgres/usage-scope.test.ts
