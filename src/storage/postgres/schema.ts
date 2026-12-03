@@ -489,7 +489,17 @@ BEGIN
     INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
     VALUES (
       OLD.id, OLD.team_id, OLD.project_id, 'delete',
-      jsonb_build_object('id', OLD.id, 'teamId', OLD.team_id, 'projectId', OLD.project_id, 'deletedAt', now())
+      jsonb_build_object(
+        'id', OLD.id,
+        'teamId', OLD.team_id,
+        'projectId', OLD.project_id,
+        'deletedAt', now(),
+        -- Preserve only the stable sync origin, not arbitrary memory metadata.
+        -- The source device needs it to remove its native row on a remote tombstone.
+        'metadata', jsonb_build_object(
+          'enterpriseSync', COALESCE(OLD.metadata->'enterpriseSync', '{}'::jsonb)
+        )
+      )
     )
     RETURNING change_id INTO v_change_id;
     PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', OLD.team_id, 'projectId', OLD.project_id, 'cursor', v_change_id::text)::text);
@@ -501,7 +511,17 @@ BEGIN
     INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
     VALUES (
       OLD.id, OLD.team_id, OLD.project_id, 'delete',
-      jsonb_build_object('id', OLD.id, 'teamId', OLD.team_id, 'projectId', OLD.project_id, 'deletedAt', now())
+      jsonb_build_object(
+        'id', OLD.id,
+        'teamId', OLD.team_id,
+        'projectId', OLD.project_id,
+        'deletedAt', now(),
+        -- Preserve only the stable sync origin, not arbitrary memory metadata.
+        -- The source device needs it to remove its native row on a remote tombstone.
+        'metadata', jsonb_build_object(
+          'enterpriseSync', COALESCE(OLD.metadata->'enterpriseSync', '{}'::jsonb)
+        )
+      )
     )
     RETURNING change_id INTO v_change_id;
     PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', OLD.team_id, 'projectId', OLD.project_id, 'cursor', v_change_id::text)::text);
