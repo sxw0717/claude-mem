@@ -193,6 +193,18 @@ describe.skipIf(!databaseUrl)('enterprise bootstrap and existing-team claim endp
       headers: { Authorization: `Bearer ${secondTeamBody.apiKey}` },
     })).status).toBe(200);
 
+    // The primary project's key cannot be widened by choosing another team
+    // or project in the URL, even though its actor is a global administrator.
+    expect((await fetch(`http://127.0.0.1:${port}/v1/teams/${secondTeamId}/members`, {
+      headers: { Authorization: `Bearer ${body.apiKey}` },
+    })).status).toBe(404);
+    expect((await claimAdditional(teamId, secondProjectId)).status).toBe(404);
+    const secondProjectMembership = await pool.query(
+      'SELECT count(*)::int AS count FROM project_members WHERE project_id = $1 AND user_id = $2',
+      [secondProjectId, body.admin.id],
+    );
+    expect(secondProjectMembership.rows[0].count).toBe(1);
+
     const adminMemberships = await pool.query(
       `SELECT team_id, project_id FROM project_members
        WHERE user_id = $1 ORDER BY team_id, project_id`,
