@@ -313,6 +313,122 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       },
     ));
 
+    // Claim an existing populated team database. The same out-of-band token
+    // used for first bootstrap authorizes this one-time operation. We deliberately
+    // claim exactly one existing team/project; other projects require explicit
+    // member provisioning and new project-bound keys after strict RBAC is enabled.
+    app.post('/v1/enterprise/claim', this.handleCreate(
+      z.object({
+        adminEmail: z.string().trim().email().max(320),
+        adminName: z.string().trim().min(1).max(120),
+        teamId: z.string().min(1).max(128),
+        projectId: z.string().min(1).max(128),
+      }),
+      async (req, res, body) => {
+        const expectedToken = process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN ?? '';
+        const suppliedToken = req.header('x-enterprise-bootstrap-token') ?? '';
+        if (expectedToken.length < 32) {
+          res.status(503).json({ error: 'BootstrapDisabled', message: 'Configure a random bootstrap token of at least 32 characters before claiming an existing team' });
+          return;
+        }
+        const expectedDigest = createHash('sha256').update(expectedToken).digest();
+        const suppliedDigest = createHash('sha256').update(suppliedToken).digest();
+        if (!timingSafeEqual(expectedDigest, suppliedDigest)) {
+          res.status(403).json({ error: 'Forbidden', message: 'Invalid bootstrap token' });
+          return;
+        }
+
+        const userId = randomUUID();
+        const keyId = randomUUID();
+        const rawKey = 'cm_' + randomBytes(32).toString('hex');
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const email = body.adminEmail.toLowerCase();
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const state = await client.query<{ completed_at: Date | null }>(
+              'SELECT completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+            );
+            if (state.rows.length === 0) {
+              throw new AppError('Enterprise bootstrap state is missing; refusing unsafe claim', 503, 'BOOTSTRAP_STATE_MISSING');
+            }
+            if (state.rows[0]?.completed_at) {
+              throw new AppError('Enterprise identity has already been initialized', 409, 'ENTERPRISE_ALREADY_INITIALIZED');
+            }
+
+            const existingUser = await client.query('SELECT 1 FROM enterprise_users LIMIT 1');
+            if (existingUser.rows.length > 0) {
+              throw new AppError('Enterprise users already exist; use the existing enterprise administrator to manage access', 409, 'ENTERPRISE_IDENTITIES_ALREADY_EXIST');
+            }
+            const team = await client.query('SELECT id FROM teams WHERE id = $1', [body.teamId]);
+            if (team.rows.length === 0) {
+              throw new AppError('The selected existing team was not found', 404, 'TEAM_NOT_FOUND');
+            }
+            const project = await client.query(
+              'SELECT id FROM projects WHERE id = $1 AND team_id = $2',
+              [body.projectId, body.teamId],
+            );
+            if (project.rows.length === 0) {
+              throw new AppError('The selected project does not belong to the selected team', 404, 'PROJECT_NOT_FOUND');
+            }
+            const duplicateEmail = await client.query(
+              'SELECT 1 FROM enterprise_users WHERE lower(email) = $1',
+              [email],
+            );
+            if (duplicateEmail.rows.length > 0) {
+              throw new AppError('An enterprise identity already uses this email address', 409, 'ENTERPRISE_EMAIL_EXISTS');
+            }
+
+            await client.query(
+              'INSERT INTO enterprise_users (id, email, display_name) VALUES ($1, $2, $3)',
+              [userId, email, body.adminName],
+            );
+            await client.query(
+              "INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, 'owner')",
+              [body.teamId, userId],
+            );
+            await client.query(
+              "INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+              [body.projectId, body.teamId, userId],
+            );
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+              [keyId, keyHash, keyPrefix, body.teamId, body.projectId, userId,
+                JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+            );
+            await client.query(
+              `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+               VALUES ($1, $2, $3, $4, $5, 'enterprise.claim', 'enterprise', $6, $7::jsonb)`,
+              [randomUUID(), body.teamId, body.projectId, userId, keyId, body.teamId,
+                JSON.stringify({ adminEmail: email, claimedExistingTeam: true })],
+            );
+            await client.query(
+              `UPDATE enterprise_bootstrap_state
+               SET completed_at = now(), admin_user_id = $1, team_id = $2, project_id = $3
+               WHERE singleton = TRUE`,
+              [userId, body.teamId, body.projectId],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+
+        res.status(201).json({
+          admin: { id: userId, email, displayName: body.adminName.trim(), role: 'owner' },
+          team: { id: body.teamId },
+          project: { id: body.projectId },
+          apiKey: rawKey,
+          scopes: ['memories:read', 'memories:write', 'admin:team'],
+          warning: 'The API key is shown once. Store it securely. Strict enterprise RBAC will reject existing unattributed keys; provision each additional project member and issue new project-bound keys before enabling strict mode.',
+        });
+      },
+    ));
+
     const baseWrite = requirePostgresServerAuth(this.options.pool, {
       authMode: this.options.authMode,
       allowLocalDevBypass: this.options.allowLocalDevBypass,
