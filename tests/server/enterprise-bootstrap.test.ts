@@ -74,6 +74,140 @@ describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () =>
     }),
   });
 
+
+  const claimExisting = (token: string, teamId: string, projectId: string) => fetch(
+    `http://127.0.0.1:${port}/v1/enterprise/claim`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-enterprise-bootstrap-token': token },
+      body: JSON.stringify({
+        adminEmail: 'claimed-owner@example.test',
+        adminName: 'Claimed Owner',
+        teamId,
+        projectId,
+      }),
+    },
+  );
+
+  it('rejects an existing-team claim without the out-of-band token', async () => {
+    const teamId = crypto.randomUUID();
+    const projectId = crypto.randomUUID();
+    await pool.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [teamId, 'Existing Engineering']);
+    await pool.query('INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)', [
+      projectId, teamId, 'Existing Memory',
+    ]);
+
+    expect((await claimExisting('', teamId, projectId)).status).toBe(403);
+    expect((await claimExisting('incorrect-token', teamId, projectId)).status).toBe(403);
+    expect((await pool.query('SELECT count(*)::int AS count FROM enterprise_users')).rows[0].count).toBe(0);
+    expect((await pool.query('SELECT completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE')).rows[0].completed_at).toBeNull();
+  });
+
+  it('claims one existing team/project atomically and issues a project-bound owner key', async () => {
+    const teamId = crypto.randomUUID();
+    const projectId = crypto.randomUUID();
+    const siblingProjectId = crypto.randomUUID();
+    await pool.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [teamId, 'Existing Engineering']);
+    await pool.query(
+      'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3), ($4, $2, $5)',
+      [projectId, teamId, 'Existing Shared Memory', siblingProjectId, 'Existing Private Memory'],
+    );
+
+    const response = await claimExisting('test-only-enterprise-bootstrap-token-32chars', teamId, projectId);
+    expect(response.status).toBe(201);
+    const body = await response.json() as {
+      admin: { id: string; email: string; role: string };
+      team: { id: string };
+      project: { id: string };
+      apiKey: string;
+    };
+    expect(body.admin.email).toBe('claimed-owner@example.test');
+    expect(body.admin.role).toBe('owner');
+    expect(body.team.id).toBe(teamId);
+    expect(body.project.id).toBe(projectId);
+
+    const membership = await pool.query(
+      `SELECT tm.role AS team_role, pm.role AS project_role
+       FROM team_members tm
+       JOIN project_members pm ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id
+       WHERE tm.team_id = $1 AND tm.user_id = $2 AND pm.project_id = $3`,
+      [teamId, body.admin.id, projectId],
+    );
+    expect(membership.rows).toEqual([{ team_role: 'owner', project_role: 'owner' }]);
+
+    const key = await pool.query(
+      'SELECT key_hash, actor_id, project_id FROM api_keys WHERE team_id = $1 AND project_id = $2',
+      [teamId, projectId],
+    );
+    expect(key.rows).toHaveLength(1);
+    expect(key.rows[0].actor_id).toBe(body.admin.id);
+    expect(key.rows[0].project_id).toBe(projectId);
+    expect(await verifyRawKeyAgainstStoredHashAsync(body.apiKey, key.rows[0].key_hash)).toBe(true);
+
+    const unclaimedProject = await pool.query(
+      'SELECT count(*)::int AS count FROM project_members WHERE project_id = $1 AND user_id = $2',
+      [siblingProjectId, body.admin.id],
+    );
+    expect(unclaimedProject.rows[0].count).toBe(0);
+
+    const state = await pool.query(
+      'SELECT admin_user_id, team_id, project_id, completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE',
+    );
+    expect(state.rows[0]).toMatchObject({ admin_user_id: body.admin.id, team_id: teamId, project_id: projectId });
+    expect(state.rows[0].completed_at).not.toBeNull();
+
+    const audit = await pool.query(
+      "SELECT action FROM audit_log WHERE action = 'enterprise.claim' AND team_id = $1",
+      [teamId],
+    );
+    expect(audit.rows).toHaveLength(1);
+
+    const authorized = await fetch(`http://127.0.0.1:${port}/v1/changes`, {
+      headers: { Authorization: `Bearer ${body.apiKey}` },
+    });
+    expect(authorized.status).toBe(200);
+    expect((await claimExisting('test-only-enterprise-bootstrap-token-32chars', teamId, projectId)).status).toBe(409);
+  });
+
+  it('rejects claiming a project that does not belong to the selected team without partial writes', async () => {
+    const teamAId = crypto.randomUUID();
+    const teamBId = crypto.randomUUID();
+    const projectBId = crypto.randomUUID();
+    await pool.query('INSERT INTO teams (id, name) VALUES ($1, $2), ($3, $4)', [
+      teamAId, 'Team A', teamBId, 'Team B',
+    ]);
+    await pool.query('INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)', [
+      projectBId, teamBId, 'Project B',
+    ]);
+
+    const response = await claimExisting('test-only-enterprise-bootstrap-token-32chars', teamAId, projectBId);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: 'PROJECT_NOT_FOUND' });
+    expect((await pool.query('SELECT count(*)::int AS count FROM enterprise_users')).rows[0].count).toBe(0);
+    expect((await pool.query('SELECT completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE')).rows[0].completed_at).toBeNull();
+  });
+
+  it('allows only one concurrent claim of an existing team', async () => {
+    const teamId = crypto.randomUUID();
+    const projectId = crypto.randomUUID();
+    await pool.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [teamId, 'Claim Race']);
+    await pool.query('INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)', [
+      projectId, teamId, 'Claim Race Project',
+    ]);
+
+    const responses = await Promise.all([
+      claimExisting('test-only-enterprise-bootstrap-token-32chars', teamId, projectId),
+      claimExisting('test-only-enterprise-bootstrap-token-32chars', teamId, projectId),
+    ]);
+    expect(responses.map(response => response.status).sort()).toEqual([201, 409]);
+    const counts = await pool.query(`SELECT
+      (SELECT count(*)::int FROM enterprise_users) AS users,
+      (SELECT count(*)::int FROM team_members WHERE team_id = $1 AND role = 'owner') AS owners,
+      (SELECT count(*)::int FROM project_members WHERE project_id = $2 AND role = 'owner') AS project_owners,
+      (SELECT count(*)::int FROM api_keys WHERE team_id = $1 AND project_id = $2) AS keys`, [teamId, projectId]);
+    expect(counts.rows[0]).toEqual({ users: 1, owners: 1, project_owners: 1, keys: 1 });
+  });
+
   it('rejects missing or incorrect out-of-band bootstrap token', async () => {
     expect((await provision('')).status).toBe(403);
     expect((await provision('incorrect-token')).status).toBe(403);
