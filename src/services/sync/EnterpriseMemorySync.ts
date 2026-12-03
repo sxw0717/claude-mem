@@ -161,10 +161,10 @@ export function deriveEnterpriseMemoryId(deviceId: string, localId: number): str
 
 /**
  * Sync origin metadata arrives from the shared server and is therefore
- * untrusted. A record is considered native to this device only when both
- * origin fields match the device's deterministic remote ID mapping. Merely
- * claiming our device ID must never suppress a remote memory or delete a
- * local SQLite row.
+ * untrusted. A record is considered native to this device only when this
+ * local SQLite database has an acknowledgement for that exact remote ID and
+ * the ID matches the device's deterministic local-ID mapping. Merely claiming
+ * our device ID must never suppress a remote memory or delete a local row.
  */
 export function isSelfOriginatedEnterpriseMemory(
   deviceId: string,
