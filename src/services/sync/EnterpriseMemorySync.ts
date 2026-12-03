@@ -160,6 +160,28 @@ export function deriveEnterpriseMemoryId(deviceId: string, localId: number): str
 }
 
 /**
+ * Sync origin metadata arrives from the shared server and is therefore
+ * untrusted. A record is considered native to this device only when both
+ * origin fields match the device's deterministic remote ID mapping. Merely
+ * claiming our device ID must never suppress a remote memory or delete a
+ * local SQLite row.
+ */
+export function isSelfOriginatedEnterpriseMemory(
+  deviceId: string,
+  remoteId: string,
+  originDeviceId: string,
+  originLocalId: string,
+): boolean {
+  if (!deviceId || originDeviceId !== deviceId || !/^[1-9][0-9]*$/.test(originLocalId)) {
+    return false;
+  }
+  const localId = Number(originLocalId);
+  return Number.isSafeInteger(localId)
+    && String(localId) === originLocalId
+    && remoteId === deriveEnterpriseMemoryId(deviceId, localId);
+}
+
+/**
  * Separate durable queue for the enterprise Postgres protocol. It deliberately
  * does not reuse SyncHub's outbox: the two cloud destinations have independent
  * acknowledgement, conflict and deletion semantics.
@@ -587,7 +609,7 @@ export class EnterpriseMemorySync {
         const originLocalId = stringValue(syncMetadata.originLocalId);
 
         if (change.operation === 'delete') {
-          if (originDeviceId === this.deviceId) {
+          if (isSelfOriginatedEnterpriseMemory(this.deviceId, remoteId, originDeviceId, originLocalId)) {
             const localId = Number(originLocalId);
             if (Number.isSafeInteger(localId) && localId > 0) {
               const deleted = this.db.prepare(
@@ -615,7 +637,7 @@ export class EnterpriseMemorySync {
           continue;
         }
 
-        if (originDeviceId === this.deviceId) continue;
+        if (isSelfOriginatedEnterpriseMemory(this.deviceId, remoteId, originDeviceId, originLocalId)) continue;
         if (!memorySessionId) continue;
 
         const localMemory = jsonObject(metadata.localMemory);
