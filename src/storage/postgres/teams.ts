@@ -88,15 +88,21 @@ export class PostgresTeamsRepository {
       `
         INSERT INTO team_members (team_id, user_id, role, metadata)
         VALUES ($1, $2, $3, $4::jsonb)
-        ON CONFLICT (team_id, user_id) DO NOTHING
+        ON CONFLICT (team_id, user_id) DO UPDATE SET
+          -- Owner promotion/transfer has a dedicated transaction. A generic
+          -- add/upsert may update non-owner roles but must never demote an owner
+          -- or silently promote another member to owner.
+          role = CASE
+            WHEN team_members.role = 'owner' OR excluded.role = 'owner' THEN team_members.role
+            ELSE excluded.role
+          END,
+          metadata = excluded.metadata,
+          updated_at = now()
         RETURNING *
       `,
       [input.teamId, input.userId, input.role, JSON.stringify(input.metadata ?? {})]
     );
-    if (!row) {
-      throw new Error('Team member already exists; use updateMemberRole for role changes');
-    }
-    return mapTeamMemberRow(row);
+    return mapTeamMemberRow(row!);
   }
 
   async getMember(teamId: string, userId: string): Promise<PostgresTeamMember | null> {
