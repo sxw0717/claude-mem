@@ -9,9 +9,10 @@ FROM postgres:${PG_MAJOR}-trixie
 ARG PG_MAJOR
 
 # Version prefixes rather than exact versions: PGDG keeps only the last few
-# builds of a package, so an exact pin stops building within months.
+# builds of a package, so an exact pin stops building within months. Keep the
+# pg_textsearch prefix aligned with the current PGDG package series.
 ARG PGVECTOR_VERSION=0.8.*
-ARG PG_TEXTSEARCH_VERSION=1.5.*
+ARG PG_TEXTSEARCH_VERSION=1.6.*
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \

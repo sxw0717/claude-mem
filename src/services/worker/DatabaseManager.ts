@@ -20,6 +20,7 @@ import { parseRetentionDays } from '../../shared/retention-days.js';
 import type { DBSession } from '../worker-types.js';
 import { ensureLocalDeviceIdentity } from '../sync/local-device-identity.js';
 import { SyncRecoveryReader } from '../sync/SyncRecoveryReader.js';
+import { EnterpriseMemorySync, disableEnterpriseMemorySync, enterpriseMemorySyncConfigFromEnv } from '../sync/EnterpriseMemorySync.js';
 import { initializeConflictRecoverySchema, SyncConflictRecovery } from '../sync/SyncConflictRecovery.js';
 
 export class DatabaseManager {
@@ -28,6 +29,7 @@ export class DatabaseManager {
   private sessionSearch: SessionSearch | null = null;
   private chromaSync: ChromaSync | null = null;
   private cloudSync: CloudSync | null = null;
+  private enterpriseMemorySync: EnterpriseMemorySync | null = null;
   private syncRecoveryReader: SyncRecoveryReader | null = null;
   private syncConflictRecovery: SyncConflictRecovery | null = null;
   private backupManager: BackupManager | null = null;
@@ -132,6 +134,36 @@ export class DatabaseManager {
     // other devices and cmem.ai use), under the id CloudSync resolved.
     this.sessionStore.setLocalSyncDeviceId(this.cloudSync?.status().deviceId ?? settings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID);
 
+    const enterpriseSyncConfig = enterpriseMemorySyncConfigFromEnv();
+    if (enterpriseSyncConfig) {
+      try {
+        this.enterpriseMemorySync = new EnterpriseMemorySync(
+          this.db,
+          this.sessionStore,
+          this.sessionStore.getLocalSyncDeviceId(),
+          enterpriseSyncConfig,
+          this.chromaSync,
+        );
+        this.enterpriseMemorySync.start();
+      } catch (error) {
+        this.enterpriseMemorySync = null;
+        disableEnterpriseMemorySync(this.db);
+        logger.error('DB', 'Enterprise sync disabled because its local state does not match the configured scope', {
+          error: error instanceof Error ? error.message : 'enterprise_sync_initialization_failed',
+        });
+      }
+    } else {
+      disableEnterpriseMemorySync(this.db);
+      if (
+      process.env.CLAUDE_MEM_ENTERPRISE_SYNC_URL ||
+      process.env.CLAUDE_MEM_ENTERPRISE_SYNC_API_KEY ||
+      process.env.CLAUDE_MEM_ENTERPRISE_SYNC_PROJECT_ID ||
+      process.env.CLAUDE_MEM_ENTERPRISE_SYNC_LOCAL_PROJECT
+    ) {
+      logger.warn('DB', 'Enterprise sync configuration is incomplete; sync remains disabled');
+      }
+    }
+
     purgeLinkedToolUses(this.db, parseRetentionDays(settings.CLAUDE_MEM_TOOL_USES_RETENTION_DAYS));
 
     // Automatic local snapshots are opt-in. Disabled installs get null so the
@@ -156,6 +188,8 @@ export class DatabaseManager {
     this.mediaStore = null;
     this.chromaSync = null;
 
+    this.enterpriseMemorySync?.stop();
+    this.enterpriseMemorySync = null;
     this.cloudSync?.stop();
     this.cloudSync = null;
     this.syncRecoveryReader?.close();
@@ -206,6 +240,10 @@ export class DatabaseManager {
 
   getCloudSync(): CloudSync | null {
     return this.cloudSync;
+  }
+
+  getEnterpriseMemorySync(): EnterpriseMemorySync | null {
+    return this.enterpriseMemorySync;
   }
 
   getSyncRecoveryReader(): SyncRecoveryReader | null { return this.syncRecoveryReader; }

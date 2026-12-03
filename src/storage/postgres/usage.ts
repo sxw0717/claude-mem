@@ -45,14 +45,20 @@ export class PostgresUsageRepository {
     return Number(res.rows[0]?.total ?? 0);
   }
 
-  /** Per-kind totals for a team since `since` — the /v1/usage read. */
-  async summarize(input: { teamId: string; since: Date }): Promise<Record<string, number>> {
+  /** Per-kind totals for a team or one project since `since` — the /v1/usage read. */
+  async summarize(input: { teamId: string; since: Date; projectId?: string | null }): Promise<Record<string, number>> {
+    const params: Array<string | Date> = [input.teamId, input.since];
+    let scope = '';
+    if (input.projectId) {
+      params.push(input.projectId);
+      scope = ' AND project_id = $3';
+    }
     const res = await this.client.query<{ kind: string; total: string }>(
       `SELECT kind, SUM(quantity)::bigint AS total
          FROM usage_events
-        WHERE team_id = $1 AND created_at >= $2
+        WHERE team_id = $1 AND created_at >= $2${scope}
         GROUP BY kind`,
-      [input.teamId, input.since],
+      params,
     );
     const out: Record<string, number> = {};
     for (const row of res.rows) out[row.kind] = Number(row.total);

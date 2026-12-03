@@ -78,10 +78,12 @@ async function authenticatePostgresRequest(
   // Windows-canary line) authenticate without a per-client custom config.
   const rawKey = parseBearerToken(authorization) || xApiKey || null;
 
+  const enterpriseRbac = process.env.CLAUDE_MEM_ENTERPRISE_RBAC === '1' || process.env.CLAUDE_MEM_ENTERPRISE_RBAC === 'true';
   const allowLocalDevBypass = options.allowLocalDevBypass
     ?? process.env.CLAUDE_MEM_ALLOW_LOCAL_DEV_BYPASS === '1';
   if (
     !rawKey
+    && !enterpriseRbac
     && authMode === 'local-dev'
     && allowLocalDevBypass
     && isLocalhost(req)
@@ -95,6 +97,7 @@ async function authenticatePostgresRequest(
       projectId: null,
       scopes: ['local-dev'],
       apiKeyId: null,
+      actorId: null,
       mode: 'local-dev',
     };
     req.authContext = ctx;
@@ -127,13 +130,47 @@ async function authenticatePostgresRequest(
     return;
   }
 
+  let teamRole: 'owner' | 'admin' | 'member' | 'viewer' | null = null;
+  let projectRole: 'owner' | 'admin' | 'member' | 'viewer' | null = null;
+  if (enterpriseRbac) {
+    if (!verified.teamId || !verified.projectId) {
+      res.status(403).json({ error: 'Forbidden', message: 'Enterprise RBAC requires a project-bound API key' });
+      return;
+    }
+    const membership = await pool.query<{ team_role: string; project_role: string | null }>(
+      `SELECT tm.role AS team_role, pm.role AS project_role
+       FROM team_members tm
+       INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+       INNER JOIN project_members pm
+         ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id AND pm.project_id = $3
+       WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'`,
+      [verified.teamId, verified.actorId, verified.projectId],
+    );
+    const team = membership.rows[0]?.team_role;
+    const project = membership.rows[0]?.project_role;
+    if (!['owner', 'admin', 'member', 'viewer'].includes(team ?? '')
+      || !['owner', 'admin', 'member', 'viewer'].includes(project ?? '')) {
+      res.status(403).json({ error: 'Forbidden', message: 'API key actor is not an active member of this team and project' });
+      return;
+    }
+    teamRole = team as 'owner' | 'admin' | 'member' | 'viewer';
+    projectRole = project as 'owner' | 'admin' | 'member' | 'viewer';
+    if (options.requiredScopes?.includes('memories:write') && (teamRole === 'viewer' || projectRole === 'viewer')) {
+      res.status(403).json({ error: 'Forbidden', message: 'Viewer membership is read-only' });
+      return;
+    }
+  }
+
   const ctx: AuthContext = {
-    userId: null,
+    userId: enterpriseRbac ? verified.actorId : null,
     organizationId: null,
     teamId: verified.teamId,
     projectId: verified.projectId,
     scopes: verified.scopes,
     apiKeyId: verified.apiKeyId,
+    actorId: verified.actorId,
+    teamRole,
+    projectRole,
     mode: 'api-key',
   };
   req.authContext = ctx;
@@ -142,6 +179,7 @@ async function authenticatePostgresRequest(
 
 interface VerifiedPostgresApiKey {
   apiKeyId: string;
+  actorId: string;
   teamId: string | null;
   projectId: string | null;
   scopes: string[];
@@ -211,6 +249,7 @@ export async function verifyPostgresApiKey(
   }
   return {
     apiKeyId: matched.id,
+    actorId: matched.actorId,
     teamId: matched.teamId,
     projectId: matched.projectId,
     scopes,

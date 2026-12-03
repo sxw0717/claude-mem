@@ -18,6 +18,12 @@ export interface AuthContext {
   projectId: string | null;
   scopes: string[];
   apiKeyId: string | null;
+  /** Actor identity recorded when the API key was issued (Postgres backend). */
+  actorId?: string | null;
+  /** Verified enterprise team membership role when strict RBAC is enabled. */
+  teamRole?: 'owner' | 'admin' | 'member' | 'viewer' | null;
+  /** Project membership role for project-bound enterprise API keys. */
+  projectRole?: 'owner' | 'admin' | 'member' | 'viewer' | null;
   mode: 'api-key' | 'local-dev';
 }
 

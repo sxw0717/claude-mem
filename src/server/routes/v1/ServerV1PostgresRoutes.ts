@@ -34,13 +34,14 @@ import {
 import { requirePostgresServerAuth } from '../../middleware/postgres-auth.js';
 import { PostgresDataDeletionRepository } from '../../../storage/postgres/data-deletion.js';
 import { requestIdMiddleware } from '../../middleware/request-id.js';
+import { SharedMemoryNotificationHub } from '../../realtime/SharedMemoryNotificationHub.js';
 import type { ActiveServerQueueManager } from '../../runtime/ActiveServerQueueManager.js';
 import type { ServerQueueManager } from '../../runtime/types.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createRecallMcpServer, type RecallBackend } from '../../mcp/recall-mcp-server.js';
 import { serverUsageGuards } from '../../middleware/usage-guards.js';
 import { PostgresUsageRepository } from '../../../storage/postgres/usage.js';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { apiKeyPrefix, hashApiKeyAsync } from '../../auth/api-key-hash.js';
 import { PostgresServerSessionsRepository, type PostgresServerSession } from '../../../storage/postgres/server-sessions.js';
@@ -176,8 +177,10 @@ function responseWaitSignal(res: Response): { signal: AbortSignal; dispose: () =
 export class ServerV1PostgresRoutes implements RouteHandler {
   private readonly ingestEvents: IngestEventsService;
   private readonly endSession: EndSessionService;
+  private readonly notificationHub: SharedMemoryNotificationHub;
 
   constructor(private readonly options: ServerV1PostgresRoutesOptions) {
+    this.notificationHub = new SharedMemoryNotificationHub(options.pool);
     this.ingestEvents = new IngestEventsService({
       pool: options.pool,
       resolveEventQueue: () => this.resolveQueue('event') as never,
@@ -208,6 +211,224 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     // an inbound X-Request-Id header) so registering it multiple times for
     // overlapping route trees would still produce one canonical id per req.
     app.use('/v1', requestIdMiddleware());
+    // One-time enterprise bootstrap. The provisioning token is configured out of band
+    // and never accepted from query/body parameters. The singleton row is locked
+    // inside the transaction so simultaneous requests cannot create two owners.
+    app.post('/v1/bootstrap', this.handleCreate(
+      z.object({
+        adminEmail: z.string().trim().email().max(320),
+        adminName: z.string().trim().min(1).max(120),
+        teamName: z.string().trim().min(1).max(120),
+        projectName: z.string().trim().min(1).max(120),
+      }),
+      async (req, res, body) => {
+        const expectedToken = process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN ?? '';
+        const suppliedToken = req.header('x-enterprise-bootstrap-token') ?? '';
+        if (expectedToken.length < 32) {
+          res.status(503).json({ error: 'BootstrapDisabled', message: 'Configure a random bootstrap token of at least 32 characters before provisioning' });
+          return;
+        }
+        const expectedDigest = createHash('sha256').update(expectedToken).digest();
+        const suppliedDigest = createHash('sha256').update(suppliedToken).digest();
+        if (!timingSafeEqual(expectedDigest, suppliedDigest)) {
+          res.status(403).json({ error: 'Forbidden', message: 'Invalid bootstrap token' });
+          return;
+        }
+
+        const userId = randomUUID();
+        const teamId = randomUUID();
+        const projectId = randomUUID();
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const email = body.adminEmail.toLowerCase();
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const state = await client.query<{ completed_at: Date | null }>(
+              'SELECT completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+            );
+            if (state.rows.length === 0) {
+              throw new AppError('Enterprise bootstrap state is missing; refusing unsafe provisioning', 503, 'BOOTSTRAP_STATE_MISSING');
+            }
+            if (state.rows[0]?.completed_at) {
+              throw new AppError('Enterprise bootstrap has already been completed', 409, 'BOOTSTRAP_ALREADY_COMPLETED');
+            }
+            const existingTeams = await client.query('SELECT 1 FROM teams LIMIT 1');
+            if (existingTeams.rows.length > 0) {
+              throw new AppError('This database already contains teams; use the existing administrative provisioning path', 409, 'BOOTSTRAP_DATABASE_NOT_EMPTY');
+            }
+            await client.query(
+              'INSERT INTO enterprise_users (id, email, display_name) VALUES ($1, $2, $3)',
+              [userId, email, body.adminName],
+            );
+            await client.query(
+              'INSERT INTO teams (id, name) VALUES ($1, $2)',
+              [teamId, body.teamName],
+            );
+            await client.query(
+              "INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, 'owner')",
+              [teamId, userId],
+            );
+            await client.query(
+              'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
+              [projectId, teamId, body.projectName],
+            );
+            await client.query(
+              "INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+              [projectId, teamId, userId],
+            );
+            const keyId = randomUUID();
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+              [keyId, keyHash, keyPrefix, teamId, projectId, userId, JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+            );
+            await client.query(
+              `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+               VALUES ($1, $2, $3, $4, $5, 'enterprise.bootstrap', 'enterprise', $6, $7::jsonb)`,
+              [randomUUID(), teamId, projectId, userId, keyId, teamId, JSON.stringify({ adminEmail: email })],
+            );
+            await client.query(
+              `UPDATE enterprise_bootstrap_state
+               SET completed_at = now(), admin_user_id = $1, team_id = $2, project_id = $3
+               WHERE singleton = TRUE`,
+              [userId, teamId, projectId],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+        res.status(201).json({
+          admin: { id: userId, email, displayName: body.adminName.trim(), role: 'owner' },
+          team: { id: teamId, name: body.teamName.trim() },
+          project: { id: projectId, name: body.projectName.trim() },
+          apiKey: rawKey,
+          scopes: ['memories:read', 'memories:write', 'admin:team'],
+          warning: 'The API key is shown once. Store it securely; rotate it if it is lost.',
+        });
+      },
+    ));
+
+    // Claim an existing populated team database. The same out-of-band token
+    // used for first bootstrap authorizes this one-time operation. We deliberately
+    // claim exactly one existing team/project; other projects require explicit
+    // member provisioning and new project-bound keys after strict RBAC is enabled.
+    app.post('/v1/enterprise/claim', this.handleCreate(
+      z.object({
+        adminEmail: z.string().trim().email().max(320),
+        adminName: z.string().trim().min(1).max(120),
+        teamId: z.string().min(1).max(128),
+        projectId: z.string().min(1).max(128),
+      }),
+      async (req, res, body) => {
+        const expectedToken = process.env.CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN ?? '';
+        const suppliedToken = req.header('x-enterprise-bootstrap-token') ?? '';
+        if (expectedToken.length < 32) {
+          res.status(503).json({ error: 'BootstrapDisabled', message: 'Configure a random bootstrap token of at least 32 characters before claiming an existing team' });
+          return;
+        }
+        const expectedDigest = createHash('sha256').update(expectedToken).digest();
+        const suppliedDigest = createHash('sha256').update(suppliedToken).digest();
+        if (!timingSafeEqual(expectedDigest, suppliedDigest)) {
+          res.status(403).json({ error: 'Forbidden', message: 'Invalid bootstrap token' });
+          return;
+        }
+
+        const userId = randomUUID();
+        const keyId = randomUUID();
+        const rawKey = 'cm_' + randomBytes(32).toString('hex');
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const email = body.adminEmail.toLowerCase();
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const state = await client.query<{ completed_at: Date | null }>(
+              'SELECT completed_at FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+            );
+            if (state.rows.length === 0) {
+              throw new AppError('Enterprise bootstrap state is missing; refusing unsafe claim', 503, 'BOOTSTRAP_STATE_MISSING');
+            }
+            if (state.rows[0]?.completed_at) {
+              throw new AppError('Enterprise identity has already been initialized', 409, 'ENTERPRISE_ALREADY_INITIALIZED');
+            }
+
+            const existingUser = await client.query('SELECT 1 FROM enterprise_users LIMIT 1');
+            if (existingUser.rows.length > 0) {
+              throw new AppError('Enterprise users already exist; use the existing enterprise administrator to manage access', 409, 'ENTERPRISE_IDENTITIES_ALREADY_EXIST');
+            }
+            const team = await client.query('SELECT id FROM teams WHERE id = $1', [body.teamId]);
+            if (team.rows.length === 0) {
+              throw new AppError('The selected existing team was not found', 404, 'TEAM_NOT_FOUND');
+            }
+            const project = await client.query(
+              'SELECT id FROM projects WHERE id = $1 AND team_id = $2',
+              [body.projectId, body.teamId],
+            );
+            if (project.rows.length === 0) {
+              throw new AppError('The selected project does not belong to the selected team', 404, 'PROJECT_NOT_FOUND');
+            }
+            const duplicateEmail = await client.query(
+              'SELECT 1 FROM enterprise_users WHERE lower(email) = $1',
+              [email],
+            );
+            if (duplicateEmail.rows.length > 0) {
+              throw new AppError('An enterprise identity already uses this email address', 409, 'ENTERPRISE_EMAIL_EXISTS');
+            }
+
+            await client.query(
+              'INSERT INTO enterprise_users (id, email, display_name) VALUES ($1, $2, $3)',
+              [userId, email, body.adminName],
+            );
+            await client.query(
+              "INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, 'owner')",
+              [body.teamId, userId],
+            );
+            await client.query(
+              "INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+              [body.projectId, body.teamId, userId],
+            );
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+              [keyId, keyHash, keyPrefix, body.teamId, body.projectId, userId,
+                JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+            );
+            await client.query(
+              `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+               VALUES ($1, $2, $3, $4, $5, 'enterprise.claim', 'enterprise', $6, $7::jsonb)`,
+              [randomUUID(), body.teamId, body.projectId, userId, keyId, body.teamId,
+                JSON.stringify({ adminEmail: email, claimedExistingTeam: true })],
+            );
+            await client.query(
+              `UPDATE enterprise_bootstrap_state
+               SET completed_at = now(), admin_user_id = $1, team_id = $2, project_id = $3
+               WHERE singleton = TRUE`,
+              [userId, body.teamId, body.projectId],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+
+        res.status(201).json({
+          admin: { id: userId, email, displayName: body.adminName.trim(), role: 'owner' },
+          team: { id: body.teamId },
+          project: { id: body.projectId },
+          apiKey: rawKey,
+          scopes: ['memories:read', 'memories:write', 'admin:team'],
+          warning: 'The API key is shown once. Store it securely. Strict enterprise RBAC will reject existing unattributed keys; provision each additional project member and issue new project-bound keys before enabling strict mode.',
+        });
+      },
+    ));
+
     const baseWrite = requirePostgresServerAuth(this.options.pool, {
       authMode: this.options.authMode,
       allowLocalDevBypass: this.options.allowLocalDevBypass,
@@ -218,6 +439,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       allowLocalDevBypass: this.options.allowLocalDevBypass,
       requiredScopes: ['memories:read'],
     });
+
     const baseKeyIssuer = requirePostgresServerAuth(this.options.pool, {
       authMode: this.options.authMode,
       allowLocalDevBypass: this.options.allowLocalDevBypass,
@@ -232,12 +454,1024 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     const readAuth: RequestHandler[] = [baseRead, ...serverUsageGuards(this.options.pool)];
     const keyIssuerAuth: RequestHandler[] = [baseKeyIssuer, ...serverUsageGuards(this.options.pool, { write: true })];
 
+    // SSE is an advisory wake-up multiplexed over one shared Postgres LISTEN
+    // connection. Clients must pull the durable feed from their own cursor.
+    app.get('/v1/changes/stream', readAuth, this.asyncHandler(async (req, res) => {
+      const teamId = this.requireTeamId(req, res);
+      if (!teamId) return;
+      const projectId = req.authContext?.projectId ?? null;
+      const parsed = z.object({ after: z.string().regex(/^\d{1,19}$/).optional() }).safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'ValidationError', issues: parsed.error.issues });
+        return;
+      }
+
+      let closed = false;
+      let unsubscribe = () => {};
+      let heartbeat: ReturnType<typeof setInterval> | null = null;
+      let authorizationCheck: ReturnType<typeof setInterval> | null = null;
+      let checkingAuthorization = false;
+      let maxLifetime: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (heartbeat) clearInterval(heartbeat);
+        if (authorizationCheck) clearInterval(authorizationCheck);
+        if (maxLifetime) clearTimeout(maxLifetime);
+        unsubscribe();
+      };
+      res.on('close', cleanup);
+      unsubscribe = await this.notificationHub.subscribe((notice) => {
+        if (closed || notice.teamId !== teamId) return;
+        if (projectId && notice.projectId !== projectId) return;
+        res.write('event: advance\ndata: ' + JSON.stringify({ cursor: notice.cursor }) + '\n\n');
+      });
+      if (closed) {
+        unsubscribe();
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.write('event: ready\ndata: ' + JSON.stringify({ after: parsed.data.after ?? '0' }) + '\n\n');
+      heartbeat = setInterval(() => {
+        if (!closed) res.write(': keepalive\n\n');
+      }, 15_000);
+      if (req.authContext?.apiKeyId) {
+        authorizationCheck = setInterval(async () => {
+          if (closed || checkingAuthorization) return;
+          checkingAuthorization = true;
+          try {
+            const key = await this.options.pool.query(
+              `SELECT 1 FROM api_keys
+               WHERE id = $1 AND team_id = $2
+                 AND project_id IS NOT DISTINCT FROM $3
+                 AND revoked_at IS NULL
+                 AND scopes @> '["memories:read"]'::jsonb
+                 AND (expires_at IS NULL OR expires_at > now())`,
+              [req.authContext?.apiKeyId, teamId, projectId],
+            );
+            if (key.rows.length === 0) {
+              res.write('event: auth_revoked\ndata: {}\n\n');
+              res.end();
+              return;
+            }
+            const strictRbac = process.env.CLAUDE_MEM_ENTERPRISE_RBAC === '1'
+              || process.env.CLAUDE_MEM_ENTERPRISE_RBAC === 'true';
+            if (strictRbac) {
+              const membership = await this.options.pool.query(
+                `SELECT 1
+                 FROM team_members tm
+                 INNER JOIN enterprise_users eu ON eu.id = tm.user_id AND eu.status = 'active'
+                 INNER JOIN project_members pm
+                   ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id AND pm.project_id = $3
+                 WHERE tm.team_id = $1 AND tm.user_id = $2`,
+                [teamId, req.authContext?.actorId, projectId],
+              );
+              if (membership.rows.length === 0) {
+                res.write('event: auth_revoked\ndata: {}\n\n');
+                res.end();
+              }
+            }
+          } catch {
+            // Fail closed if authorization can no longer be revalidated.
+            res.end();
+          } finally {
+            checkingAuthorization = false;
+          }
+        }, 30_000);
+      }
+      maxLifetime = setTimeout(() => {
+        if (closed) return;
+        res.write('event: reconnect\ndata: {}\n\n');
+        res.end();
+      }, 5 * 60_000);
+    }));
+    // Cursor pull is the source of truth for saved-memory sync. Realtime
+    // notifications may wake clients later, but reconnect always resumes here.
+    app.get('/v1/changes', readAuth, this.asyncHandler(async (req, res) => {
+      const parsed = z.object({
+        after: z.string().regex(/^\d{1,19}$/).optional(),
+        limit: z.coerce.number().int().min(1).max(500).optional(),
+      }).safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'ValidationError', issues: parsed.error.issues });
+        return;
+      }
+      const teamId = this.requireTeamId(req, res);
+      if (!teamId) return;
+      const after = parsed.data.after ?? '0';
+      if (after.length === 19 && after > '9223372036854775807') {
+        res.status(400).json({ error: 'ValidationError', message: 'after cursor exceeds the supported range' });
+        return;
+      }
+      const limit = parsed.data.limit ?? 100;
+      const projectId = req.authContext?.projectId ?? null;
+      const params: Array<string | number> = [teamId, after];
+      let sql = [
+        'SELECT change_id::text AS cursor, observation_id, team_id, project_id, operation, record, created_at',
+        'FROM shared_memory_changes',
+        'WHERE team_id = $1 AND change_id > $2::bigint',
+      ].join(' ');
+      if (projectId) {
+        params.push(projectId);
+        sql += ' AND project_id = $' + params.length;
+      }
+      params.push(limit + 1);
+      sql += ' ORDER BY change_id ASC LIMIT $' + params.length;
+      const result = await this.options.pool.query<{
+        cursor: string;
+        observation_id: string;
+        team_id: string;
+        project_id: string;
+        operation: 'upsert' | 'delete';
+        record: Record<string, unknown>;
+        created_at: Date;
+      }>(sql, params);
+      const hasMore = result.rows.length > limit;
+      const changes = result.rows.slice(0, limit).map(row => ({
+        cursor: row.cursor,
+        observationId: row.observation_id,
+        teamId: row.team_id,
+        projectId: row.project_id,
+        operation: row.operation,
+        record: row.record,
+        createdAt: row.created_at.toISOString(),
+      }));
+      res.status(200).json({
+        changes,
+        nextCursor: changes.length > 0 ? changes[changes.length - 1]!.cursor : after,
+        hasMore,
+      });
+    }));
+
+    const assertTeamAdministrator = (req: Request, res: Response): { teamId: string; actorId: string; role: 'owner' | 'admin' } | null => {
+      const teamId = this.routeParam(req.params.teamId);
+      const auth = req.authContext;
+      if (!teamId || !auth || auth.teamId !== teamId) {
+        res.status(404).json({ error: 'NotFound', message: 'Team not found' });
+        return null;
+      }
+      if (auth.teamRole !== 'owner' && auth.teamRole !== 'admin') {
+        res.status(403).json({ error: 'Forbidden', message: 'Owner or admin membership is required' });
+        return null;
+      }
+      if (!auth.actorId) {
+        res.status(403).json({ error: 'Forbidden', message: 'A verified enterprise user identity is required' });
+        return null;
+      }
+      return { teamId, actorId: auth.actorId, role: auth.teamRole };
+    };
+
+    // The first bootstrap administrator is the single enterprise-level
+    // administrator for this single-enterprise deployment. Team owners must
+    // not gain global user-suspension privileges merely by owning a team.
+    const assertEnterpriseAdministrator = async (req: Request, res: Response): Promise<string | null> => {
+      const actorId = req.authContext?.actorId;
+      if (!actorId) {
+        res.status(403).json({ error: 'Forbidden', message: 'A verified enterprise user identity is required' });
+        return null;
+      }
+      const result = await this.options.pool.query<{ admin_user_id: string | null }>(
+        'SELECT admin_user_id FROM enterprise_bootstrap_state WHERE singleton = TRUE',
+      );
+      if (result.rows[0]?.admin_user_id !== actorId) {
+        res.status(403).json({ error: 'Forbidden', message: 'Enterprise administrator privileges are required' });
+        return null;
+      }
+      return actorId;
+    };
+
+    // A bootstrap enterprise administrator can explicitly claim additional
+    // legacy teams/projects one at a time. Each claim adds membership and issues
+    // a separate project-bound key; no team-wide key or implicit cross-project
+    // memory access is created.
+    app.post('/v1/enterprise/teams/:teamId/projects/:projectId/claim', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const actorId = await assertEnterpriseAdministrator(req, res);
+      if (!actorId) return;
+      const teamId = this.routeParam(req.params.teamId);
+      const projectId = this.routeParam(req.params.projectId);
+      if (!teamId || !projectId) {
+        res.status(400).json({ error: 'ValidationError', message: 'teamId and projectId are required' });
+        return;
+      }
+
+      const user = await this.options.pool.query<{ email: string; status: string }>(
+        'SELECT email, status FROM enterprise_users WHERE id = $1',
+        [actorId],
+      );
+      if (user.rows[0]?.status !== 'active') {
+        res.status(403).json({ error: 'Forbidden', message: 'An active enterprise administrator identity is required' });
+        return;
+      }
+
+      const rawKey = 'cm_' + randomBytes(32).toString('hex');
+      const keyHash = await hashApiKeyAsync(rawKey);
+      const keyPrefix = apiKeyPrefix(rawKey);
+      const keyId = randomUUID();
+      try {
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          const team = await client.query('SELECT id FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+          if (team.rows.length === 0) {
+            throw new AppError('The selected existing team was not found', 404, 'TEAM_NOT_FOUND');
+          }
+          const project = await client.query(
+            'SELECT id FROM projects WHERE id = $1 AND team_id = $2 FOR UPDATE',
+            [projectId, teamId],
+          );
+          if (project.rows.length === 0) {
+            throw new AppError('The selected project does not belong to the selected team', 404, 'PROJECT_NOT_FOUND');
+          }
+
+          await client.query(
+            `INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, 'owner')
+             ON CONFLICT (team_id, user_id) DO UPDATE SET role = 'owner', updated_at = now()`,
+            [teamId, actorId],
+          );
+          await client.query(
+            `INSERT INTO project_members (project_id, team_id, user_id, role)
+             VALUES ($1, $2, $3, 'owner')
+             ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'owner', updated_at = now()`,
+            [projectId, teamId, actorId],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [keyId, keyHash, keyPrefix, teamId, projectId, actorId,
+              JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, $5, 'enterprise.team.claim', 'enterprise_team', $6, $7::jsonb)`,
+            [randomUUID(), teamId, projectId, actorId, req.authContext?.apiKeyId ?? null, teamId,
+              JSON.stringify({ projectId, adminEmail: user.rows[0]!.email, additionalClaim: true })],
+          );
+        });
+      } catch (error) {
+        if (error instanceof AppError) {
+          res.status(error.statusCode).json({ error: error.code, message: error.message });
+          return;
+        }
+        throw error;
+      }
+
+      res.status(201).json({
+        team: { id: teamId },
+        project: { id: projectId },
+        apiKey: rawKey,
+        scopes: ['memories:read', 'memories:write', 'admin:team'],
+        warning: 'The project-bound API key is shown once. Store it securely; access remains limited to this project.',
+      });
+    }));
+
+    // Create another team inside this single enterprise. Only the bootstrap
+    // enterprise administrator may cross team boundaries to provision it.
+    // The new team/project owner membership and first project key are atomic.
+    app.post('/v1/teams', keyIssuerAuth, this.handleCreate(
+      z.object({
+        name: z.string().trim().min(1).max(120),
+        projectName: z.string().trim().min(1).max(120),
+      }),
+      async (req, res, body) => {
+        const actorId = await assertEnterpriseAdministrator(req, res);
+        if (!actorId) return;
+        const teamId = randomUUID();
+        const projectId = randomUUID();
+        const keyId = randomUUID();
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = ['memories:read', 'memories:write', 'admin:team'];
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          const state = await client.query<{ admin_user_id: string | null }>(
+            'SELECT admin_user_id FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+          );
+          if (state.rows[0]?.admin_user_id !== actorId) {
+            throw new AppError('Enterprise administrator privileges changed; reload and retry', 403, 'ENTERPRISE_ADMIN_REQUIRED');
+          }
+          await client.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [teamId, body.name]);
+          await client.query(
+            'INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, $3)',
+            [teamId, actorId, 'owner'],
+          );
+          await client.query(
+            'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
+            [projectId, teamId, body.projectName],
+          );
+          await client.query(
+            'INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, $4)',
+            [projectId, teamId, actorId, 'owner'],
+          );
+          await client.query(
+            'INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)',
+            [keyId, keyHash, keyPrefix, teamId, projectId, actorId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            'INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)',
+            [randomUUID(), teamId, projectId, actorId, req.authContext?.apiKeyId ?? null,
+              'enterprise.team.create', 'team', teamId, JSON.stringify({ projectId, projectName: body.projectName })],
+          );
+        });
+        res.status(201).json({
+          team: { id: teamId, name: body.name },
+          project: { id: projectId, teamId, name: body.projectName },
+          apiKey: rawKey,
+          scopes,
+          warning: 'The new team owner API key is shown once. Store it securely.',
+        });
+      },
+    ));
+
+    // Suspend/restore enterprise identities. Suspension revokes every active
+    // key in the same transaction; reactivation never resurrects credentials.
+    // The bootstrap administrator is protected from self-lockout and must be
+    // recovered operationally by the database owner if compromised.
+    app.patch('/v1/enterprise/users/:userId/status', keyIssuerAuth, this.handleCreate(
+      z.object({ status: z.enum(['active', 'suspended']) }),
+      async (req, res, body) => {
+        const actorId = await assertEnterpriseAdministrator(req, res);
+        if (!actorId) return;
+        const userId = this.routeParam(req.params.userId);
+        if (!userId || userId === actorId) {
+          res.status(400).json({ error: 'ValidationError', message: 'A different enterprise userId is required' });
+          return;
+        }
+        let previousStatus: string = 'active';
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const state = await client.query<{ admin_user_id: string | null }>(
+              'SELECT admin_user_id FROM enterprise_bootstrap_state WHERE singleton = TRUE FOR UPDATE',
+            );
+            if (state.rows[0]?.admin_user_id !== actorId) {
+              throw new AppError('Enterprise administrator privileges changed; reload and retry', 403, 'ENTERPRISE_ADMIN_REQUIRED');
+            }
+            if (state.rows[0]?.admin_user_id === userId) {
+              throw new AppError('The bootstrap administrator cannot be suspended through this endpoint', 409, 'BOOTSTRAP_ADMIN_PROTECTED');
+            }
+            const target = await client.query<{ id: string; status: 'active' | 'suspended' }>(
+              'SELECT id, status FROM enterprise_users WHERE id = $1 FOR UPDATE',
+              [userId],
+            );
+            if (target.rows.length === 0) {
+              throw new AppError('Enterprise user not found', 404, 'ENTERPRISE_USER_NOT_FOUND');
+            }
+            previousStatus = target.rows[0]!.status;
+            if (body.status === 'suspended') {
+              const soleOwner = await client.query<{ team_id: string }>(
+                `SELECT t.id AS team_id
+                 FROM teams t
+                 INNER JOIN team_members tm ON tm.team_id = t.id
+                 WHERE tm.user_id = $1 AND tm.role = 'owner'
+                   AND (SELECT count(*)
+                        FROM team_members owners
+                        INNER JOIN enterprise_users active_owner
+                          ON active_owner.id = owners.user_id AND active_owner.status = 'active'
+                        WHERE owners.team_id = t.id AND owners.role = 'owner') = 1
+                 FOR UPDATE OF t`,
+                [userId],
+              );
+              if (soleOwner.rows.length > 0) {
+                throw new AppError(
+                  'Transfer team ownership before suspending this user',
+                  409,
+                  'USER_IS_SOLE_TEAM_OWNER',
+                );
+              }
+            }
+            await client.query(
+              'UPDATE enterprise_users SET status = $2, updated_at = now() WHERE id = $1',
+              [userId, body.status],
+            );
+            if (body.status === 'suspended') {
+              await client.query(
+                'UPDATE api_keys SET revoked_at = now(), updated_at = now() WHERE actor_id = $1 AND revoked_at IS NULL',
+                [userId],
+              );
+            }
+            await client.query(
+              'INSERT INTO audit_log (id, actor_id, api_key_id, action, resource_type, resource_id, details) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)',
+              [randomUUID(), actorId, req.authContext?.apiKeyId ?? null,
+                body.status === 'suspended' ? 'enterprise.user.suspend' : 'enterprise.user.activate',
+                'enterprise_user', userId, JSON.stringify({ status: body.status })],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+        res.status(200).json({
+          userId,
+          status: body.status,
+          credentialsRevoked: body.status === 'suspended',
+          reactivationRequiresNewKey: body.status === 'active' && previousStatus === 'suspended',
+        });
+      },
+    ));
+
+    // Team membership administration is enabled only when strict enterprise
+    // RBAC is active; the auth middleware verifies actor membership first.
+    app.get('/v1/teams/:teamId/members', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = assertTeamAdministrator(req, res);
+      if (!access) return;
+      const result = await this.options.pool.query(
+        `SELECT eu.id, eu.email, eu.display_name, eu.status, tm.role, tm.created_at
+         FROM team_members tm
+         INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+         WHERE tm.team_id = $1
+         ORDER BY tm.created_at ASC, eu.email ASC`,
+        [access.teamId],
+      );
+      res.status(200).json({ members: result.rows });
+    }));
+
+    app.post('/v1/teams/:teamId/members', keyIssuerAuth, this.handleCreate(
+      z.object({
+        email: z.string().trim().email().max(320),
+        displayName: z.string().trim().min(1).max(120),
+        projectId: z.string().min(1).max(128),
+        role: z.enum(['admin', 'member', 'viewer']).default('member'),
+      }),
+      async (req, res, body) => {
+        const access = assertTeamAdministrator(req, res);
+        if (!access) return;
+        if (body.role === 'admin' && access.role !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only the team owner can grant admin role' });
+          return;
+        }
+        const email = body.email.toLowerCase();
+        const userId = randomUUID();
+        let createdUserId: string = userId;
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const project = await client.query(
+              'SELECT id FROM projects WHERE id = $1 AND team_id = $2',
+              [body.projectId, access.teamId],
+            );
+            if (project.rows.length === 0) {
+              throw new AppError('Project not found in this team', 404, 'PROJECT_NOT_FOUND');
+            }
+            const existing = await client.query<{ id: string; status: string }>(
+              'SELECT id, status FROM enterprise_users WHERE lower(email) = $1 FOR UPDATE',
+              [email],
+            );
+            const memberId = existing.rows[0]?.id ?? userId;
+            createdUserId = memberId;
+            if (existing.rows[0]?.status === 'suspended') {
+              throw new AppError('This enterprise user is suspended', 409, 'USER_SUSPENDED');
+            }
+            if (!existing.rows[0]) {
+              await client.query(
+                'INSERT INTO enterprise_users (id, email, display_name) VALUES ($1, $2, $3)',
+                [memberId, email, body.displayName],
+              );
+            }
+            const membership = await client.query(
+              `INSERT INTO team_members (team_id, user_id, role)
+               VALUES ($1, $2, $3)
+               ON CONFLICT (team_id, user_id) DO NOTHING
+               RETURNING user_id`,
+              [access.teamId, memberId, body.role],
+            );
+            if (membership.rows.length === 0) {
+              const existingMembership = await client.query(
+                'SELECT user_id FROM team_members WHERE team_id = $1 AND user_id = $2',
+                [access.teamId, memberId],
+              );
+              if (existingMembership.rows.length === 0) {
+                throw new AppError('Could not establish team membership', 409, 'MEMBERSHIP_CONFLICT');
+              }
+            }
+            const projectMembership = await client.query(
+              `INSERT INTO project_members (project_id, team_id, user_id, role)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (project_id, user_id) DO NOTHING
+               RETURNING user_id`,
+              [body.projectId, access.teamId, memberId, body.role],
+            );
+            if (projectMembership.rows.length === 0) {
+              throw new AppError('User already has membership in this project', 409, 'PROJECT_MEMBER_ALREADY_EXISTS');
+            }
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+              [randomUUID(), keyHash, keyPrefix, access.teamId, body.projectId, memberId, JSON.stringify(scopes)],
+            );
+            await client.query(
+              `INSERT INTO audit_log (id, team_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+               VALUES ($1, $2, $3, $4, 'team.member.add', 'team_member', $5, $6::jsonb)`,
+              [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, memberId, JSON.stringify({ role: body.role })],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+        res.status(201).json({
+          member: { id: createdUserId, email, displayName: body.displayName.trim(), role: body.role, projectId: body.projectId },
+          apiKey: rawKey,
+          scopes,
+          warning: 'The API key is shown once. Deliver it securely to the invited user.',
+        });
+      },
+    ));
+
+    app.patch('/v1/teams/:teamId/members/:userId', keyIssuerAuth, this.handleCreate(
+      z.object({ role: z.enum(['admin', 'member', 'viewer']) }),
+      async (req, res, body) => {
+        const access = assertTeamAdministrator(req, res);
+        if (!access) return;
+        if (body.role === 'admin' && access.role !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only the team owner can grant admin role' });
+          return;
+        }
+        const userId = this.routeParam(req.params.userId);
+        if (!userId || userId === access.actorId) {
+          res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required' });
+          return;
+        }
+        const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
+        const result = await withPostgresTransaction(this.options.pool, async (client) => {
+          const changed = await client.query(
+            `UPDATE team_members SET role = $3, updated_at = now()
+             WHERE team_id = $1 AND user_id = $2 AND role <> 'owner'
+             RETURNING user_id`,
+            [access.teamId, userId, body.role],
+          );
+          if (changed.rows.length === 0) return false;
+          await client.query(
+            `UPDATE api_keys SET scopes = $3::jsonb, updated_at = now()
+             WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL`,
+            [access.teamId, userId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, 'team.member.role.update', 'team_member', $5, $6::jsonb)`,
+            [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, userId, JSON.stringify({ role: body.role })],
+          );
+          return true;
+        });
+        if (!result) {
+          res.status(404).json({ error: 'NotFound', message: 'Member not found or is team owner' });
+          return;
+        }
+        res.status(200).json({ userId, role: body.role, scopes });
+      },
+    ));
+
+    app.delete('/v1/teams/:teamId/members/:userId', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = assertTeamAdministrator(req, res);
+      if (!access) return;
+      const userId = this.routeParam(req.params.userId);
+      if (!userId || userId === access.actorId) {
+        res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required' });
+        return;
+      }
+      const removed = await withPostgresTransaction(this.options.pool, async (client) => {
+        const result = await client.query(
+          "DELETE FROM team_members WHERE team_id = $1 AND user_id = $2 AND role <> 'owner' RETURNING user_id",
+          [access.teamId, userId],
+        );
+        if (result.rows.length === 0) return false;
+        await client.query('DELETE FROM project_members WHERE team_id = $1 AND user_id = $2', [access.teamId, userId]);
+        await client.query(
+          'UPDATE api_keys SET revoked_at = now(), updated_at = now() WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL',
+          [access.teamId, userId],
+        );
+        await client.query(
+          `INSERT INTO audit_log (id, team_id, actor_id, api_key_id, action, resource_type, resource_id)
+           VALUES ($1, $2, $3, $4, 'team.member.remove', 'team_member', $5)`,
+          [randomUUID(), access.teamId, access.actorId, req.authContext?.apiKeyId ?? null, userId],
+        );
+        return true;
+      });
+      if (!removed) {
+        res.status(404).json({ error: 'NotFound', message: 'Member not found or is team owner' });
+        return;
+      }
+      res.status(204).send();
+    }));
+
+    app.post('/v1/teams/:teamId/transfer-ownership', keyIssuerAuth, this.handleCreate(
+      z.object({
+        targetUserId: z.string().min(1).max(128),
+        projectId: z.string().min(1).max(128),
+      }),
+      async (req, res, body) => {
+        const access = assertTeamAdministrator(req, res);
+        if (!access) return;
+        if (access.role !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only the current team owner can transfer ownership' });
+          return;
+        }
+        if (body.targetUserId === access.actorId) {
+          res.status(400).json({ error: 'ValidationError', message: 'The new owner must be a different user' });
+          return;
+        }
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const keyId = randomUUID();
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          await client.query('SELECT id FROM teams WHERE id = $1 FOR UPDATE', [access.teamId]);
+          const currentOwners = await client.query<{ user_id: string }>(
+            "SELECT user_id FROM team_members WHERE team_id = $1 AND role = 'owner' FOR UPDATE",
+            [access.teamId],
+          );
+          if (currentOwners.rows.length !== 1 || currentOwners.rows[0]?.user_id !== access.actorId) {
+            throw new AppError('Team ownership changed; reload permissions before retrying', 409, 'OWNER_CHANGED');
+          }
+          const target = await client.query(
+            `SELECT tm.user_id
+             FROM team_members tm
+             INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+             WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'
+             FOR UPDATE OF tm, eu`,
+            [access.teamId, body.targetUserId],
+          );
+          if (target.rows.length === 0) {
+            throw new AppError('The new owner must already be an active member of this team', 404, 'TARGET_MEMBER_NOT_FOUND');
+          }
+          const project = await client.query(
+            'SELECT id FROM projects WHERE id = $1 AND team_id = $2',
+            [body.projectId, access.teamId],
+          );
+          if (project.rows.length === 0) {
+            throw new AppError('Project not found in this team', 404, 'PROJECT_NOT_FOUND');
+          }
+          await client.query(
+            "UPDATE team_members SET role = 'admin', updated_at = now() WHERE team_id = $1 AND user_id = $2 AND role = 'owner'",
+            [access.teamId, access.actorId],
+          );
+          await client.query(
+            "UPDATE team_members SET role = 'owner', updated_at = now() WHERE team_id = $1 AND user_id = $2",
+            [access.teamId, body.targetUserId],
+          );
+          await client.query(
+            `INSERT INTO project_members (project_id, team_id, user_id, role)
+             SELECT id, team_id, $2, 'admin' FROM projects WHERE team_id = $1
+             ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'admin', updated_at = now()`,
+            [access.teamId, access.actorId],
+          );
+          await client.query(
+            `INSERT INTO project_members (project_id, team_id, user_id, role)
+             SELECT id, team_id, $2, 'owner' FROM projects WHERE team_id = $1
+             ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'owner', updated_at = now()`,
+            [access.teamId, body.targetUserId],
+          );
+          await client.query(
+            `UPDATE api_keys SET scopes = $3::jsonb, updated_at = now()
+             WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL`,
+            [access.teamId, access.actorId, JSON.stringify(['memories:read', 'memories:write'])],
+          );
+          await client.query(
+            `UPDATE api_keys SET scopes = $3::jsonb, updated_at = now()
+             WHERE team_id = $1 AND actor_id = $2 AND revoked_at IS NULL`,
+            [access.teamId, body.targetUserId, JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [keyId, keyHash, keyPrefix, access.teamId, body.projectId, body.targetUserId, JSON.stringify(['memories:read', 'memories:write', 'admin:team'])],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, $5, 'team.owner.transfer', 'team_member', $6, $7::jsonb)`,
+            [randomUUID(), access.teamId, body.projectId, access.actorId, req.authContext?.apiKeyId ?? null, body.targetUserId, JSON.stringify({ previousOwnerId: access.actorId })],
+          );
+        });
+        res.status(200).json({
+          newOwnerId: body.targetUserId,
+          previousOwnerId: access.actorId,
+          projectId: body.projectId,
+          apiKey: rawKey,
+          scopes: ['memories:read', 'memories:write', 'admin:team'],
+          warning: 'The new owner API key is shown once. Store it securely and deliver it to the new owner.',
+        });
+      },
+    ));
+
+    const resolveProjectAdministrator = async (req: Request, res: Response): Promise<{
+      teamId: string;
+      projectId: string;
+      actorId: string;
+      teamRole: 'owner' | 'admin' | 'member' | 'viewer';
+      projectRole: 'owner' | 'admin' | 'member' | 'viewer';
+    } | null> => {
+      const projectId = this.routeParam(req.params.projectId);
+      const auth = req.authContext;
+      if (!projectId || !auth || !auth.teamId || !auth.actorId || auth.projectId !== projectId) {
+        res.status(404).json({ error: 'NotFound', message: 'Project not found' });
+        return null;
+      }
+      if (!auth.teamRole || !auth.projectRole) {
+        res.status(403).json({ error: 'Forbidden', message: 'Verified project membership is required' });
+        return null;
+      }
+      if (!['owner', 'admin'].includes(auth.teamRole) && !['owner', 'admin'].includes(auth.projectRole)) {
+        res.status(403).json({ error: 'Forbidden', message: 'Project owner or admin membership is required' });
+        return null;
+      }
+      const project = await this.options.pool.query(
+        'SELECT id FROM projects WHERE id = $1 AND team_id = $2',
+        [projectId, auth.teamId],
+      );
+      if (project.rows.length === 0) {
+        res.status(404).json({ error: 'NotFound', message: 'Project not found' });
+        return null;
+      }
+      return {
+        teamId: auth.teamId,
+        projectId,
+        actorId: auth.actorId,
+        teamRole: auth.teamRole,
+        projectRole: auth.projectRole,
+      };
+    };
+
+    app.get('/v1/projects/:projectId/members', readAuth, this.asyncHandler(async (req, res) => {
+      const access = await resolveProjectAdministrator(req, res);
+      if (!access) return;
+      const result = await this.options.pool.query(
+        `SELECT eu.id, eu.email, eu.display_name, eu.status, pm.role, pm.created_at
+         FROM project_members pm
+         INNER JOIN enterprise_users eu ON eu.id = pm.user_id
+         WHERE pm.team_id = $1 AND pm.project_id = $2
+         ORDER BY pm.created_at ASC, eu.email ASC`,
+        [access.teamId, access.projectId],
+      );
+      res.status(200).json({ members: result.rows });
+    }));
+
+    app.post('/v1/projects/:projectId/members', keyIssuerAuth, this.handleCreate(
+      z.object({
+        userId: z.string().min(1).max(128),
+        role: z.enum(['admin', 'member', 'viewer']).default('member'),
+      }),
+      async (req, res, body) => {
+        const access = await resolveProjectAdministrator(req, res);
+        if (!access) return;
+        if (body.role === 'admin' && access.teamRole !== 'owner' && access.projectRole !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only a team or project owner can grant project admin role' });
+          return;
+        }
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
+        try {
+          await withPostgresTransaction(this.options.pool, async (client) => {
+            const teamMember = await client.query(
+              `SELECT 1 FROM team_members tm
+               INNER JOIN enterprise_users eu ON eu.id = tm.user_id
+               WHERE tm.team_id = $1 AND tm.user_id = $2 AND eu.status = 'active'
+               FOR UPDATE OF tm, eu`,
+              [access.teamId, body.userId],
+            );
+            if (teamMember.rows.length === 0) {
+              throw new AppError('User must be an active member of this team first', 404, 'TEAM_MEMBER_NOT_FOUND');
+            }
+            const inserted = await client.query(
+              `INSERT INTO project_members (project_id, team_id, user_id, role)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (project_id, user_id) DO NOTHING
+               RETURNING user_id`,
+              [access.projectId, access.teamId, body.userId, body.role],
+            );
+            if (inserted.rows.length === 0) {
+              throw new AppError('User already belongs to this project', 409, 'PROJECT_MEMBER_ALREADY_EXISTS');
+            }
+            await client.query(
+              `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+              [randomUUID(), keyHash, keyPrefix, access.teamId, access.projectId, body.userId, JSON.stringify(scopes)],
+            );
+            await client.query(
+              `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+               VALUES ($1, $2, $3, $4, $5, 'project.member.add', 'project_member', $6, $7::jsonb)`,
+              [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null, body.userId, JSON.stringify({ role: body.role })],
+            );
+          });
+        } catch (error) {
+          if (error instanceof AppError) {
+            res.status(error.statusCode).json({ error: error.code, message: error.message });
+            return;
+          }
+          throw error;
+        }
+        res.status(201).json({
+          userId: body.userId,
+          projectId: access.projectId,
+          role: body.role,
+          apiKey: rawKey,
+          scopes,
+          warning: 'The project API key is shown once. Deliver it securely to the user.',
+        });
+      },
+    ));
+
+    app.patch('/v1/projects/:projectId/members/:userId', keyIssuerAuth, this.handleCreate(
+      z.object({ role: z.enum(['admin', 'member', 'viewer']) }),
+      async (req, res, body) => {
+        const access = await resolveProjectAdministrator(req, res);
+        if (!access) return;
+        if (body.role === 'admin' && access.teamRole !== 'owner' && access.projectRole !== 'owner') {
+          res.status(403).json({ error: 'Forbidden', message: 'Only a team or project owner can grant project admin role' });
+          return;
+        }
+        const userId = this.routeParam(req.params.userId);
+        if (!userId || userId === access.actorId) {
+          res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required' });
+          return;
+        }
+        const scopes = body.role === 'viewer' ? ['memories:read'] : ['memories:read', 'memories:write'];
+        const changed = await withPostgresTransaction(this.options.pool, async (client) => {
+          const result = await client.query(
+            `UPDATE project_members SET role = $3, updated_at = now()
+             WHERE project_id = $1 AND user_id = $2 AND role <> 'owner'
+             RETURNING user_id`,
+            [access.projectId, userId, body.role],
+          );
+          if (result.rows.length === 0) return false;
+          await client.query(
+            `UPDATE api_keys SET scopes = $4::jsonb, updated_at = now()
+             WHERE team_id = $1 AND project_id = $2 AND actor_id = $3 AND revoked_at IS NULL`,
+            [access.teamId, access.projectId, userId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, $5, 'project.member.role.update', 'project_member', $6, $7::jsonb)`,
+            [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null, userId, JSON.stringify({ role: body.role })],
+          );
+          return true;
+        });
+        if (!changed) {
+          res.status(404).json({ error: 'NotFound', message: 'Project member not found or is project owner' });
+          return;
+        }
+        res.status(200).json({ userId, projectId: access.projectId, role: body.role, scopes });
+      },
+    ));
+
+    app.delete('/v1/projects/:projectId/members/:userId', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = await resolveProjectAdministrator(req, res);
+      if (!access) return;
+      const userId = this.routeParam(req.params.userId);
+      if (!userId || userId === access.actorId) {
+        res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required' });
+        return;
+      }
+      const removed = await withPostgresTransaction(this.options.pool, async (client) => {
+        const result = await client.query(
+          "DELETE FROM project_members WHERE project_id = $1 AND user_id = $2 AND role <> 'owner' RETURNING user_id",
+          [access.projectId, userId],
+        );
+        if (result.rows.length === 0) return false;
+        await client.query(
+          'UPDATE api_keys SET revoked_at = now(), updated_at = now() WHERE team_id = $1 AND project_id = $2 AND actor_id = $3 AND revoked_at IS NULL',
+          [access.teamId, access.projectId, userId],
+        );
+        await client.query(
+          `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id)
+           VALUES ($1, $2, $3, $4, $5, 'project.member.remove', 'project_member', $6)`,
+          [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null, userId],
+        );
+        return true;
+      });
+      if (!removed) {
+        res.status(404).json({ error: 'NotFound', message: 'Project member not found or is project owner' });
+        return;
+      }
+      res.status(204).send();
+    }));
+
+    // Rotate one user's project-bound credential without changing
+    // membership. The previous key is revoked in the same transaction that
+    // creates the replacement; the replacement scope follows both roles.
+    app.post('/v1/projects/:projectId/members/:userId/keys/rotate', keyIssuerAuth, this.asyncHandler(async (req, res) => {
+      const access = await resolveProjectAdministrator(req, res);
+      if (!access) return;
+      const userId = this.routeParam(req.params.userId);
+      if (!userId || userId === access.actorId) {
+        res.status(400).json({ error: 'ValidationError', message: 'A different member userId is required for key rotation' });
+        return;
+      }
+      const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+      const keyHash = await hashApiKeyAsync(rawKey);
+      const keyPrefix = apiKeyPrefix(rawKey);
+      try {
+        const scopes = await withPostgresTransaction(this.options.pool, async (client) => {
+          const membership = await client.query<{ team_role: string; project_role: string }>(
+            `SELECT tm.role AS team_role, pm.role AS project_role
+             FROM team_members tm
+             INNER JOIN enterprise_users eu ON eu.id = tm.user_id AND eu.status = 'active'
+             INNER JOIN project_members pm
+               ON pm.team_id = tm.team_id AND pm.user_id = tm.user_id AND pm.project_id = $3
+             WHERE tm.team_id = $1 AND tm.user_id = $2
+             FOR UPDATE OF tm, pm, eu`,
+            [access.teamId, userId, access.projectId],
+          );
+          if (membership.rows.length === 0) {
+            throw new AppError('Active team and project membership is required', 404, 'PROJECT_MEMBER_NOT_FOUND');
+          }
+          const role = membership.rows[0]!;
+          const keyScopes = role.team_role === 'viewer' || role.project_role === 'viewer'
+            ? ['memories:read']
+            : ['memories:read', 'memories:write'];
+          await client.query(
+            `UPDATE api_keys SET revoked_at = now(), updated_at = now()
+             WHERE team_id = $1 AND project_id = $2 AND actor_id = $3 AND revoked_at IS NULL`,
+            [access.teamId, access.projectId, userId],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [randomUUID(), keyHash, keyPrefix, access.teamId, access.projectId, userId, JSON.stringify(keyScopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id, details)
+             VALUES ($1, $2, $3, $4, $5, 'project.member.key.rotate', 'project_member', $6, $7::jsonb)`,
+            [randomUUID(), access.teamId, access.projectId, access.actorId, req.authContext?.apiKeyId ?? null,
+              userId, JSON.stringify({ scopes: keyScopes })],
+          );
+          return keyScopes;
+        });
+        res.status(200).json({
+          userId,
+          projectId: access.projectId,
+          apiKey: rawKey,
+          scopes,
+          warning: 'The replacement API key is shown once. The previous project key has been revoked.',
+        });
+      } catch (error) {
+        if (error instanceof AppError) {
+          res.status(error.statusCode).json({ error: error.code, message: error.message });
+          return;
+        }
+        throw error;
+      }
+    }));
+
+    // Create a project and issue the creator a project-bound key. New
+    // enterprise keys never receive team-wide project access implicitly.
+    app.post('/v1/teams/:teamId/projects', keyIssuerAuth, this.handleCreate(
+      z.object({ name: z.string().trim().min(1).max(120) }),
+      async (req, res, body) => {
+        const access = assertTeamAdministrator(req, res);
+        if (!access) return;
+        const projectId = randomUUID();
+        const rawKey = `cm_${randomBytes(32).toString('hex')}`;
+        const keyHash = await hashApiKeyAsync(rawKey);
+        const keyPrefix = apiKeyPrefix(rawKey);
+        const scopes = ['memories:read', 'memories:write'];
+        const keyId = randomUUID();
+        await withPostgresTransaction(this.options.pool, async (client) => {
+          await client.query(
+            'INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)',
+            [projectId, access.teamId, body.name],
+          );
+          await client.query(
+            'INSERT INTO project_members (project_id, team_id, user_id, role) VALUES ($1, $2, $3, $4)',
+            [projectId, access.teamId, access.actorId, access.role],
+          );
+          await client.query(
+            `INSERT INTO api_keys (id, key_hash, key_prefix, team_id, project_id, actor_id, scopes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [keyId, keyHash, keyPrefix, access.teamId, projectId, access.actorId, JSON.stringify(scopes)],
+          );
+          await client.query(
+            `INSERT INTO audit_log (id, team_id, project_id, actor_id, api_key_id, action, resource_type, resource_id)
+             VALUES ($1, $2, $3, $4, $5, 'project.create', 'project', $6)`,
+            [randomUUID(), access.teamId, projectId, access.actorId, req.authContext?.apiKeyId ?? null, projectId],
+          );
+        });
+        res.status(201).json({
+          project: { id: projectId, teamId: access.teamId, name: body.name.trim() },
+          apiKey: rawKey,
+          scopes,
+          warning: 'The project API key is shown once. Store it securely.',
+        });
+      },
+    ));
+
     // GET /v1/usage — per-kind usage totals for the caller's team this month.
     app.get('/v1/usage', readAuth, this.asyncHandler(async (req, res) => {
       const teamId = this.requireTeamId(req, res);
       if (!teamId) return;
       const monthStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
-      const usage = await new PostgresUsageRepository(this.options.pool).summarize({ teamId, since: monthStart });
+      const usage = await new PostgresUsageRepository(this.options.pool).summarize({ teamId, projectId: req.authContext?.projectId ?? null, since: monthStart });
       res.status(200).json({ since: monthStart.toISOString(), usage });
     }));
 
@@ -252,6 +1486,13 @@ export class ServerV1PostgresRoutes implements RouteHandler {
         expiresInDays: z.number().int().positive().max(365).optional(),
       }),
       async (req, res, body) => {
+        if (process.env.CLAUDE_MEM_ENTERPRISE_RBAC === '1' || process.env.CLAUDE_MEM_ENTERPRISE_RBAC === 'true') {
+          res.status(403).json({
+            error: 'Forbidden',
+            message: 'Enterprise RBAC disables shared-actor key delegation. Provision a named user or project key instead.',
+          });
+          return;
+        }
         const teamId = this.requireTeamId(req, res);
         if (!teamId) return;
         const mcpUrl = mcpConnectUrl(req);
@@ -273,7 +1514,9 @@ export class ServerV1PostgresRoutes implements RouteHandler {
           keyPrefix,
           teamId,
           projectId: req.authContext?.projectId ?? null,
-          actorId: req.authContext?.apiKeyId ?? 'api',
+          // Preserve the authenticated actor across delegated read-only keys.
+          // Older API keys without actor attribution fall back to their key id.
+          actorId: req.authContext?.actorId ?? req.authContext?.apiKeyId ?? 'api',
           scopes: ['memories:read'],
           expiresAt,
         });
@@ -952,6 +2195,84 @@ export class ServerV1PostgresRoutes implements RouteHandler {
 
     // POST /v1/memories — direct/manual observation insertion (compat alias).
     // MUST NOT call generator and MUST NOT create outbox rows.
+    // Sync only finalized memories already saved by the local runtime. This
+    // path intentionally bypasses /v1/events and all generation queues.
+    app.post('/v1/projects/:projectId/memories/sync', writeAuth, this.handleCreate(
+      z.object({
+        records: z.array(z.object({
+          id: z.string().min(1).max(128),
+          kind: z.string().min(1).max(80),
+          content: z.string().min(1).max(200_000),
+          metadata: z.record(z.string(), z.unknown()).optional(),
+          createdAt: z.string().datetime().optional(),
+        })).min(1).max(100),
+      }),
+      async (req, res, body) => {
+        const teamId = this.requireTeamId(req, res);
+        if (!teamId) return;
+        const projectId = this.routeParam(req.params.projectId);
+        if (!projectId || !this.ensureProjectAllowed(req, res, projectId)) return;
+        const imported = await withPostgresTransaction(this.options.pool, async (client) => {
+          const repo = new PostgresObservationRepository(client);
+          const results: Array<{ id: string; outcome: 'created' | 'unchanged' | 'conflict' }> = [];
+          for (const record of body.records) {
+            const result = await repo.createSynced({
+              id: record.id,
+              projectId,
+              teamId,
+              kind: record.kind,
+              content: record.content,
+              metadata: record.metadata as Record<string, unknown> | undefined,
+              createdAt: record.createdAt ? new Date(record.createdAt) : undefined,
+            });
+            results.push({ id: record.id, outcome: result.outcome });
+          }
+          return results;
+        });
+        const embedInputs = body.records
+          .filter((record, index) => imported[index]?.outcome === 'created')
+          .map(record => ({
+            id: record.id,
+            projectId,
+            teamId,
+            serverSessionId: null,
+            kind: record.kind,
+            content: record.content,
+            metadata: record.metadata ?? {},
+          }));
+        if (embedInputs.length > 0) {
+          try {
+            const embedded = await embedObservationRows(this.options.pool, embedInputs);
+            if (embedded) {
+              const embeddingRepo = new PostgresObservationEmbeddingsRepository(this.options.pool);
+              await Promise.all(embedded.map((value, index) => embeddingRepo.upsert({
+                observationId: embedInputs[index]!.id,
+                ...value,
+              })));
+            }
+          } catch (error) {
+            logger.warn('SYSTEM', 'synced memories saved without vectors; semantic backfill can recover them', {
+              projectId,
+              count: embedInputs.length,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        for (const item of imported) {
+          if (item.outcome === 'created') {
+            await this.auditWrite(req, 'memory.sync.import', item.id, projectId, { outcome: item.outcome });
+          }
+        }
+        res.status(200).json({
+          imported: imported.filter(item => item.outcome === 'created').length,
+          unchanged: imported.filter(item => item.outcome === 'unchanged').length,
+          conflicts: imported.filter(item => item.outcome === 'conflict').map(item => item.id),
+          results: imported,
+          inferenceQueued: false,
+        });
+      },
+    ));
+
     app.post('/v1/memories', writeAuth, this.handleCreate(
       z.object({
         projectId: z.string().min(1),
@@ -1430,26 +2751,12 @@ export class ServerV1PostgresRoutes implements RouteHandler {
     }));
   }
 
-  // Phase 11 — resolve actor identity for audit. We look up the api_keys row
-  // by id and read its actor_id column. This MUST NOT be used for auth — it
-  // is purely a denormalization for audit trails. If the lookup fails for
-  // any reason we return null and let the audit row carry a missing actor.
+  // Actor identity is loaded from the verified API-key row by the auth
+  // middleware. Reuse that trusted context rather than issuing another query.
+  // This remains audit attribution only; authorization must still be checked
+  // against the team membership repository at each protected operation.
   private async resolveActorId(req: Request): Promise<string | null> {
-    const apiKeyId = req.authContext?.apiKeyId ?? null;
-    if (!apiKeyId) return null;
-    try {
-      const result = await this.options.pool.query<{ actor_id: string | null }>(
-        'SELECT actor_id FROM api_keys WHERE id = $1',
-        [apiKeyId],
-      );
-      return result.rows[0]?.actor_id ?? null;
-    } catch (error) {
-      logger.warn('SYSTEM', 'failed to resolve actor_id for audit', {
-        apiKeyId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return null;
-    }
+    return req.authContext?.actorId ?? null;
   }
 
   private resolveQueue(lane: 'summary' | 'event'): ReturnType<ActiveServerQueueManager['getQueue']> | null {

@@ -228,6 +228,64 @@ export class PostgresObservationRepository {
     return mapObservationRow(row!);
   }
 
+  /**
+   * Import an already-saved local memory without invoking event ingestion or
+   * generation. Stable IDs make retries idempotent. Existing rows are never
+   * silently overwritten: differing content is returned as an explicit
+   * conflict for a later version-aware resolution flow.
+   */
+  async createSynced(input: {
+    id: string;
+    projectId: string;
+    teamId: string;
+    kind: string;
+    content: string;
+    metadata?: JsonObject;
+    createdAt?: Date;
+  }): Promise<{ observation: PostgresObservation | null; outcome: 'created' | 'unchanged' | 'conflict' }> {
+    await assertProjectOwnership(this.client, input.projectId, input.teamId);
+    const metadata = input.metadata ?? {};
+    const row = await queryOne<ObservationRow>(
+      this.client,
+      `
+        INSERT INTO observations (
+          id, project_id, team_id, kind, content, metadata, created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, COALESCE($7::timestamptz, now()))
+        ON CONFLICT (id) DO NOTHING
+        RETURNING *
+      `,
+      [
+        input.id,
+        input.projectId,
+        input.teamId,
+        input.kind,
+        input.content,
+        JSON.stringify(metadata),
+        input.createdAt ?? null,
+      ],
+    );
+    if (row) {
+      return { observation: mapObservationRow(row), outcome: 'created' };
+    }
+
+    const existing = await this.getByIdForScope({
+      id: input.id,
+      projectId: input.projectId,
+      teamId: input.teamId,
+    });
+    if (!existing) {
+      return { observation: null, outcome: 'conflict' };
+    }
+    const same = existing.kind === input.kind
+      && existing.content === input.content
+      && canonicalJson(existing.metadata) === canonicalJson(metadata);
+    return {
+      observation: same ? existing : null,
+      outcome: same ? 'unchanged' : 'conflict',
+    };
+  }
+
   async getByIdForScope(input: {
     id: string;
     projectId: string;

@@ -3,7 +3,7 @@
 import { logger } from '../../utils/logger.js';
 import type { PostgresQueryable } from './utils.js';
 
-export const SERVER_POSTGRES_SCHEMA_VERSION = 1;
+export const SERVER_POSTGRES_SCHEMA_VERSION = 2;
 
 // Phase 1b (cmem-sdk rename): the TS constant is renamed but the table-name
 // strings remain on `server_beta_*` since they are persisted DDL identifiers.
@@ -12,7 +12,11 @@ export const SERVER_POSTGRES_TABLES = [
   'server_beta_schema_migrations',
   'teams',
   'projects',
+  'enterprise_users',
+  'enterprise_bootstrap_state',
   'team_members',
+  'project_members',
+  'shared_memory_changes',
   'api_keys',
   'audit_log',
   'server_sessions',
@@ -110,7 +114,7 @@ async function applyPhase1Migration(client: PostgresQueryable): Promise<void> {
       VALUES ($1, $2)
       ON CONFLICT (version) DO NOTHING
     `,
-    [SERVER_POSTGRES_SCHEMA_VERSION, 'phase 1 postgres observation storage foundation']
+    [SERVER_POSTGRES_SCHEMA_VERSION, 'enterprise identity, RBAC and saved-memory sync foundation']
   );
 }
 
@@ -273,14 +277,46 @@ CREATE TABLE IF NOT EXISTS projects (
   UNIQUE (id, team_id)
 );
 
+CREATE TABLE IF NOT EXISTS enterprise_users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Singleton row serializes first-admin bootstrap attempts across server replicas.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_enterprise_users_email_lower ON enterprise_users (lower(email));
+
+CREATE TABLE IF NOT EXISTS enterprise_bootstrap_state (
+  singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton = TRUE),
+  completed_at TIMESTAMPTZ,
+  admin_user_id TEXT REFERENCES enterprise_users(id) ON DELETE SET NULL,
+  team_id TEXT REFERENCES teams(id) ON DELETE SET NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL
+);
+INSERT INTO enterprise_bootstrap_state (singleton) VALUES (TRUE) ON CONFLICT (singleton) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS team_members (
   team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   user_id TEXT NOT NULL,
-  role TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (team_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS project_members (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES enterprise_users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (project_id, user_id),
+  FOREIGN KEY (project_id, team_id) REFERENCES projects(id, team_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -408,6 +444,115 @@ CREATE TABLE IF NOT EXISTS observations (
   FOREIGN KEY (project_id, team_id) REFERENCES projects(id, team_id) ON DELETE CASCADE
 );
 
+-- Durable feed of committed memory mutations. It contains only saved
+-- observation records, never raw agent events or inference inputs. No foreign
+-- keys are used here so delete tombstones survive project/team deletion.
+CREATE TABLE IF NOT EXISTS shared_memory_changes (
+  change_id BIGSERIAL PRIMARY KEY,
+  observation_id TEXT NOT NULL,
+  team_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
+  record JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_shared_memory_changes_scope_cursor
+  ON shared_memory_changes(team_id, project_id, change_id);
+CREATE INDEX IF NOT EXISTS idx_shared_memory_changes_team_cursor
+  ON shared_memory_changes(team_id, change_id);
+
+CREATE OR REPLACE FUNCTION server_beta_emit_shared_memory_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $function$
+DECLARE
+  v_change_id BIGINT;
+BEGIN
+  -- Sequence values are not commit-ordered. Serialize feed writers per team
+  -- until transaction end so a lower cursor cannot commit after a higher one.
+  IF TG_OP = 'DELETE' THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended(OLD.team_id, 0));
+  ELSIF TG_OP = 'UPDATE' AND OLD.team_id IS DISTINCT FROM NEW.team_id THEN
+    PERFORM pg_advisory_xact_lock(LEAST(
+      hashtextextended(OLD.team_id, 0),
+      hashtextextended(NEW.team_id, 0)
+    ));
+    PERFORM pg_advisory_xact_lock(GREATEST(
+      hashtextextended(OLD.team_id, 0),
+      hashtextextended(NEW.team_id, 0)
+    ));
+  ELSE
+    PERFORM pg_advisory_xact_lock(hashtextextended(NEW.team_id, 0));
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
+    VALUES (
+      OLD.id, OLD.team_id, OLD.project_id, 'delete',
+      jsonb_build_object(
+        'id', OLD.id,
+        'teamId', OLD.team_id,
+        'projectId', OLD.project_id,
+        'deletedAt', now(),
+        -- Preserve only the stable sync origin, not arbitrary memory metadata.
+        -- The source device needs it to remove its native row on a remote tombstone.
+        'metadata', jsonb_build_object(
+          'enterpriseSync', COALESCE(OLD.metadata->'enterpriseSync', '{}'::jsonb)
+        )
+      )
+    )
+    RETURNING change_id INTO v_change_id;
+    PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', OLD.team_id, 'projectId', OLD.project_id, 'cursor', v_change_id::text)::text);
+    RETURN OLD;
+  END IF;
+
+  IF TG_OP = 'UPDATE'
+     AND (OLD.team_id IS DISTINCT FROM NEW.team_id OR OLD.project_id IS DISTINCT FROM NEW.project_id) THEN
+    INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
+    VALUES (
+      OLD.id, OLD.team_id, OLD.project_id, 'delete',
+      jsonb_build_object(
+        'id', OLD.id,
+        'teamId', OLD.team_id,
+        'projectId', OLD.project_id,
+        'deletedAt', now(),
+        -- Preserve only the stable sync origin, not arbitrary memory metadata.
+        -- The source device needs it to remove its native row on a remote tombstone.
+        'metadata', jsonb_build_object(
+          'enterpriseSync', COALESCE(OLD.metadata->'enterpriseSync', '{}'::jsonb)
+        )
+      )
+    )
+    RETURNING change_id INTO v_change_id;
+    PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', OLD.team_id, 'projectId', OLD.project_id, 'cursor', v_change_id::text)::text);
+  END IF;
+
+  INSERT INTO shared_memory_changes (observation_id, team_id, project_id, operation, record)
+  VALUES (
+    NEW.id, NEW.team_id, NEW.project_id, 'upsert',
+    jsonb_build_object(
+      'id', NEW.id,
+      'teamId', NEW.team_id,
+      'projectId', NEW.project_id,
+      'kind', NEW.kind,
+      'content', NEW.content,
+      'metadata', NEW.metadata,
+      'createdAt', NEW.created_at,
+      'updatedAt', NEW.updated_at
+    )
+  )
+  RETURNING change_id INTO v_change_id;
+  PERFORM pg_notify('shared_memory_changes', jsonb_build_object('teamId', NEW.team_id, 'projectId', NEW.project_id, 'cursor', v_change_id::text)::text);
+  RETURN NEW;
+END;
+$function$;
+DROP TRIGGER IF EXISTS trg_observations_shared_memory_changes ON observations;
+CREATE TRIGGER trg_observations_shared_memory_changes
+AFTER INSERT OR UPDATE OF team_id, project_id, kind, content, metadata OR DELETE
+ON observations
+FOR EACH ROW
+EXECUTE FUNCTION server_beta_emit_shared_memory_change();
+
 CREATE TABLE IF NOT EXISTS observation_sources (
   id TEXT PRIMARY KEY,
   observation_id TEXT NOT NULL REFERENCES observations(id) ON DELETE CASCADE,
@@ -477,6 +622,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_observations_generation_key_scope
 CREATE UNIQUE INDEX IF NOT EXISTS idx_observation_jobs_source_scope
   ON observation_generation_jobs(team_id, project_id, source_type, source_id, job_type);
 CREATE INDEX IF NOT EXISTS idx_projects_team ON projects(team_id, id);
+CREATE INDEX IF NOT EXISTS idx_project_members_team_user ON project_members(team_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_agent_events_team_project ON agent_events(team_id, project_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_observations_project_session ON observations(project_id, server_session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_observations_team_project ON observations(team_id, project_id, created_at);
