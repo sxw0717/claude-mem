@@ -45,9 +45,9 @@ curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/bootstrap" \
 For a database that already contains teams/projects, do not call `/v1/bootstrap`. Use the one-time claim endpoint instead:
 
 ```sh
-curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/enterprise/claim" \\ 
-  -H "Content-Type: application/json" \\ 
-  -H "X-Enterprise-Bootstrap-Token: $CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN" \\ 
+curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/enterprise/claim" \
+  -H "Content-Type: application/json" \
+  -H "X-Enterprise-Bootstrap-Token: $CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN" \
   -d '{
     "adminEmail": "admin@example.com",
     "adminName": "Enterprise Admin",
