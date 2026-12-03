@@ -166,6 +166,44 @@ describe.skipIf(!databaseUrl)('enterprise bootstrap and existing-team claim endp
       headers: { Authorization: `Bearer ${body.apiKey}` },
     });
     expect(authorized.status).toBe(200);
+
+    // The bootstrap administrator can explicitly claim further legacy
+    // projects/teams. Each claim gets its own project-bound key.
+    const claimAdditional = (targetTeamId: string, targetProjectId: string) => fetch(
+      `http://127.0.0.1:${port}/v1/enterprise/teams/${targetTeamId}/projects/${targetProjectId}/claim`,
+      { method: 'POST', headers: { Authorization: `Bearer ${body.apiKey}` } },
+    );
+    const siblingClaim = await claimAdditional(teamId, siblingProjectId);
+    expect(siblingClaim.status).toBe(201);
+    const siblingBody = await siblingClaim.json() as { apiKey: string };
+    expect((await fetch(`http://127.0.0.1:${port}/v1/changes`, {
+      headers: { Authorization: `Bearer ${siblingBody.apiKey}` },
+    })).status).toBe(200);
+
+    const secondTeamId = crypto.randomUUID();
+    const secondProjectId = crypto.randomUUID();
+    await pool.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [secondTeamId, 'Existing Product']);
+    await pool.query('INSERT INTO projects (id, team_id, name) VALUES ($1, $2, $3)', [
+      secondProjectId, secondTeamId, 'Existing Product Memory',
+    ]);
+    const secondTeamClaim = await claimAdditional(secondTeamId, secondProjectId);
+    expect(secondTeamClaim.status).toBe(201);
+    const secondTeamBody = await secondTeamClaim.json() as { apiKey: string };
+    expect((await fetch(`http://127.0.0.1:${port}/v1/teams/${secondTeamId}/members`, {
+      headers: { Authorization: `Bearer ${secondTeamBody.apiKey}` },
+    })).status).toBe(200);
+
+    const adminMemberships = await pool.query(
+      `SELECT team_id, project_id FROM project_members
+       WHERE user_id = $1 ORDER BY team_id, project_id`,
+      [body.admin.id],
+    );
+    expect(adminMemberships.rows).toEqual([
+      { team_id: teamId, project_id: projectId },
+      { team_id: teamId, project_id: siblingProjectId },
+      { team_id: secondTeamId, project_id: secondProjectId },
+    ]);
+
     expect((await claimExisting('test-only-enterprise-bootstrap-token-32chars', teamId, projectId)).status).toBe(409);
   });
 
