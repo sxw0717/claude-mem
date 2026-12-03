@@ -1273,7 +1273,7 @@ export class ServerV1PostgresRoutes implements RouteHandler {
       const teamId = this.requireTeamId(req, res);
       if (!teamId) return;
       const monthStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
-      const usage = await new PostgresUsageRepository(this.options.pool).summarize({ teamId, since: monthStart });
+      const usage = await new PostgresUsageRepository(this.options.pool).summarize({ teamId, projectId: req.authContext?.projectId ?? null, since: monthStart });
       res.status(200).json({ since: monthStart.toISOString(), usage });
     }));
 
