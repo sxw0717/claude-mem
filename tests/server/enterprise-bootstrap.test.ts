@@ -198,11 +198,13 @@ describe.skipIf(!databaseUrl)('enterprise bootstrap and existing-team claim endp
        WHERE user_id = $1 ORDER BY team_id, project_id`,
       [body.admin.id],
     );
-    expect(adminMemberships.rows).toEqual([
-      { team_id: teamId, project_id: projectId },
-      { team_id: teamId, project_id: siblingProjectId },
-      { team_id: secondTeamId, project_id: secondProjectId },
-    ]);
+    const membershipKeys = adminMemberships.rows.map(row => row.team_id + ':' + row.project_id).sort();
+    const expectedMembershipKeys = [
+      teamId + ':' + projectId,
+      teamId + ':' + siblingProjectId,
+      secondTeamId + ':' + secondProjectId,
+    ].sort();
+    expect(membershipKeys).toEqual(expectedMembershipKeys);
 
     expect((await claimExisting('test-only-enterprise-bootstrap-token-32chars', teamId, projectId)).status).toBe(409);
   });
