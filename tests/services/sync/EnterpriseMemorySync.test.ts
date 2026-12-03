@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import {
   deriveEnterpriseMemoryId,
+  isSelfOriginatedEnterpriseMemory,
   disableEnterpriseMemorySync,
   enterpriseMemorySyncConfigFromEnv,
   installEnterpriseMemorySyncSchema,
@@ -102,6 +103,17 @@ describe('EnterpriseMemorySync local outbox', () => {
     installEnterpriseMemorySyncSchema(database, '/repo-a', 'project-1', 'https://one.example.com');
     expect(() => installEnterpriseMemorySyncSchema(database, '/repo-a', 'project-2', 'https://one.example.com')).toThrow();
     expect(() => installEnterpriseMemorySyncSchema(database, '/repo-a', 'project-1', 'https://two.example.com')).toThrow();
+  });
+
+  it('trusts self-origin metadata only when the remote ID matches the deterministic local ID', () => {
+    const deviceId = 'device-a';
+    const remoteId = deriveEnterpriseMemoryId(deviceId, 42);
+
+    expect(isSelfOriginatedEnterpriseMemory(deviceId, remoteId, deviceId, '42')).toBe(true);
+    expect(isSelfOriginatedEnterpriseMemory(deviceId, 'em_forged', deviceId, '42')).toBe(false);
+    expect(isSelfOriginatedEnterpriseMemory(deviceId, remoteId, 'device-b', '42')).toBe(false);
+    expect(isSelfOriginatedEnterpriseMemory(deviceId, remoteId, deviceId, '042')).toBe(false);
+    expect(isSelfOriginatedEnterpriseMemory(deviceId, remoteId, deviceId, 'not-an-id')).toBe(false);
   });
 
   it('derives stable opaque IDs and requires complete HTTPS configuration', () => {
