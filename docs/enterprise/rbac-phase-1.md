@@ -23,7 +23,7 @@ Status: initial API-key-backed enterprise identity and team/project authorizatio
 
 1. Configure a cryptographically random bootstrap token of at least 32 characters as `CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN`. Keep it out of source control and logs.
 2. Start the PostgreSQL server so schema bootstrap runs.
-3. Call the one-time endpoint:
+3. For a new, empty database, call the one-time endpoint:
 
 ```sh
 curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/bootstrap" \
@@ -38,6 +38,26 @@ curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/bootstrap" \
 ```
 
 4. Save the returned API key securely; it is returned only once.
+
+
+### Existing populated team database
+
+For a database that already contains teams/projects, do not call `/v1/bootstrap`. Use the one-time claim endpoint instead:
+
+```sh
+curl -X POST "$CLAUDE_MEM_SERVER_URL/v1/enterprise/claim" \\ 
+  -H "Content-Type: application/json" \\ 
+  -H "X-Enterprise-Bootstrap-Token: $CLAUDE_MEM_ENTERPRISE_BOOTSTRAP_TOKEN" \\ 
+  -d '{
+    "adminEmail": "admin@example.com",
+    "adminName": "Enterprise Admin",
+    "teamId": "EXISTING_TEAM_ID",
+    "projectId": "EXISTING_PROJECT_ID"
+  }'
+```
+
+The claim operation requires the selected project to belong to the selected team. It creates one new enterprise administrator and owner membership for that team/project, records the claim in the audit log, marks the singleton bootstrap state complete, and returns a new project-bound key once. It refuses a completed bootstrap/claim or a database that already contains enterprise users. It does not automatically convert legacy team members or old API keys into verified people; they are rejected by strict RBAC until an administrator provisions each person and issues new project-bound credentials. Other existing projects remain inaccessible to the new owner until they are explicitly added as project memberships.
+
 5. Enable `CLAUDE_MEM_ENTERPRISE_RBAC=1` on every server process and restart. In this mode, project-bound keys with active team and project membership are mandatory. Existing team-scoped service keys and keys whose `actor_id` is not an enterprise user will be rejected.
 6. Use `POST /v1/teams` as the bootstrap enterprise administrator to create additional teams, each with an initial project and owner key.
 7. Use `POST /v1/teams/:teamId/members` with `email`, `displayName`, `projectId`, and optional `role` to provision a member. Deliver the returned project-bound key to that person through a secure channel.
@@ -59,7 +79,7 @@ The effective write decision requires both team and project roles to be non-view
 - SSO/OIDC, MFA, SCIM provisioning, invitation acceptance, password/session login for the PostgreSQL runtime, and recovery are not implemented. An administrator can rotate a member's key per project; self-service and enterprise-wide key rotation UX remain.
 - Project creation currently issues a project-bound key to the creator. To grant another existing team member access to that project, call the team member add endpoint again with that project's ID; a separate key is returned.
 - Team-level role changes do not overwrite project-level roles. Effective permissions are the intersection of team and project roles.
-- Existing databases with teams should not use first-admin bootstrap; it intentionally refuses a non-empty team database. A secure migration/claim procedure for existing deployments remains necessary.
+- Existing databases with teams use the one-time `/v1/enterprise/claim` flow. It deliberately refuses databases that already contain enterprise users; those require a separately reviewed identity migration.
 - This does not create cross-enterprise multi-tenancy. One database/deployment is one enterprise boundary.
 
 ## Operational warning
