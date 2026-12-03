@@ -11,7 +11,7 @@ import { createIsolatedSchema, dropSchema, poolForSchema } from '../sdk/pg-isola
 
 const databaseUrl = process.env.CLAUDE_MEM_TEST_POSTGRES_URL;
 
-describe.skipIf(!databaseUrl)('enterprise first-admin bootstrap endpoint', () => {
+describe.skipIf(!databaseUrl)('enterprise bootstrap and existing-team claim endpoints', () => {
   let pool: pg.Pool;
   let schema: string;
   let server: Server;
