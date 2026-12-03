@@ -245,4 +245,47 @@ describe('saved-memory change feed', () => {
       ['project-2', 'upsert'],
     ]);
   });
+
+  it('preserves the originating device identity in delete and old-scope tombstones', async () => {
+    const syncMetadata = {
+      enterpriseSync: { originDeviceId: 'device-origin', originLocalId: '42' },
+    };
+    await pool.query(
+      `INSERT INTO observations (id, team_id, project_id, kind, content, metadata)
+       VALUES ('origin-delete', 'team-1', 'project-1', 'fact', 'delete me', $1::jsonb)`,
+      [JSON.stringify(syncMetadata)],
+    );
+    await pool.query("DELETE FROM observations WHERE id = 'origin-delete'");
+
+    const deleted = await pool.query(
+      `SELECT operation, record->'metadata'->'enterpriseSync' AS origin
+       FROM shared_memory_changes
+       WHERE observation_id = 'origin-delete'
+       ORDER BY change_id DESC LIMIT 1`,
+    );
+    expect(deleted.rows[0]).toEqual({
+      operation: 'delete',
+      origin: syncMetadata.enterpriseSync,
+    });
+
+    await pool.query("INSERT INTO projects (id, team_id, name) VALUES ('project-2', 'team-1', 'Second')");
+    await pool.query(
+      `INSERT INTO observations (id, team_id, project_id, kind, content, metadata)
+       VALUES ('origin-move', 'team-1', 'project-1', 'fact', 'move me', $1::jsonb)`,
+      [JSON.stringify(syncMetadata)],
+    );
+    await pool.query("UPDATE observations SET project_id = 'project-2' WHERE id = 'origin-move'");
+
+    const moved = await pool.query(
+      `SELECT project_id, operation, record->'metadata'->'enterpriseSync' AS origin
+       FROM shared_memory_changes
+       WHERE observation_id = 'origin-move' AND operation = 'delete'`,
+    );
+    expect(moved.rows).toEqual([{
+      project_id: 'project-1',
+      operation: 'delete',
+      origin: syncMetadata.enterpriseSync,
+    }]);
+  });
+
 });
